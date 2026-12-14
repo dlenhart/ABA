@@ -1,0 +1,31 @@
+schema_version: 1
+app_kind: web
+toolchains: [node@22]
+services:
+  - {name: postgres, version: "16"}
+run:
+  install: npm ci
+  build: npm run build
+  start: npm start
+  stop: npm run stop
+  unit_tests: npx vitest run --reporter=junit --outputFile=$ABA_REPORT_PATH
+  acceptance_tests: PLAYWRIGHT_JUNIT_OUTPUT_NAME=$ABA_REPORT_PATH npx playwright test --reporter=junit
+items:
+  - id: I1
+    title: Add recipes
+    description: A user can add a recipe with a title and ingredients.
+    acceptance: [S1]
+  - id: I2
+    title: Recipes persist
+    description: Recipes survive a restart.
+    depends_on: [I1]
+    acceptance: [S2]
+scenarios:
+  - id: S1
+    description: Adding a recipe shows it in the list
+    steps: [Open the app, Add a recipe titled Soup]
+    expected: Soup appears in the list
+  - id: S2
+    description: Recipes survive a restart
+    steps: [Add a recipe titled Soup, Restart the app]
+    expected: Soup is still in the list

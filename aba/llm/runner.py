@@ -62,9 +62,12 @@ class ClaudeResult:
     is_error: bool
     is_usage_limit: bool
     raw: dict
+    stderr_tail: str = ""
 
 
 class ClaudeRunner(Protocol):
+    """Runs one headless agent call and returns its result."""
+
     def run(self, invocation: AgentInvocation) -> ClaudeResult: ...
 
 
@@ -92,14 +95,22 @@ def build_claude_command(invocation: AgentInvocation) -> list[str]:
     ]
 
 
-def parse_claude_output(exit_code: int, stdout: str) -> ClaudeResult:
-    """Turn a call's exit code and stdout into a `ClaudeResult`."""
+_STDERR_TAIL_CHARACTERS = 2000
+
+
+def parse_claude_output(exit_code: int, stdout: str, stderr: str = "") -> ClaudeResult:
+    """Turn a call's exit code, stdout, and stderr into a `ClaudeResult`."""
+    stderr_tail = stderr[-_STDERR_TAIL_CHARACTERS:]
     try:
         document = json.loads(stdout)
     except json.JSONDecodeError as error:
-        raise ClaudeOutputUnreadable(f"stdout is not JSON: {stdout[:200]!r}") from error
+        raise ClaudeOutputUnreadable(
+            f"stdout is not JSON: {stdout[:200]!r}; stderr: {stderr_tail!r}"
+        ) from error
     if not isinstance(document, dict) or document.get("type") != "result":
-        raise ClaudeOutputUnreadable(f"stdout is not a result document: {stdout[:200]!r}")
+        raise ClaudeOutputUnreadable(
+            f"stdout is not a result document: {stdout[:200]!r}; stderr: {stderr_tail!r}"
+        )
 
     final_text = document.get("result") or ""
     is_error = bool(document.get("is_error")) or exit_code != 0
@@ -109,6 +120,7 @@ def parse_claude_output(exit_code: int, stdout: str) -> ClaudeResult:
         is_error=is_error,
         is_usage_limit=is_error and _looks_like_usage_limit(document, final_text),
         raw=document,
+        stderr_tail=stderr_tail,
     )
 
 
@@ -116,9 +128,13 @@ class CliClaudeRunner:
     """Runs agent calls with the real `claude` CLI."""
 
     def run(self, invocation: AgentInvocation) -> ClaudeResult:
+        working_directory = invocation.working_directory.resolve()
         for required in (invocation.settings_path, invocation.instructions_path):
             if not required.is_file():
                 raise FileNotFoundError(f"agent call needs {required}")
+            # An agent could rewrite its own permissions or instructions if they lived in the repo.
+            if required.resolve().is_relative_to(working_directory):
+                raise ValueError(f"{required} must be outside the agent's working directory")
         try:
             completed = subprocess.run(
                 build_claude_command(invocation),
@@ -134,7 +150,7 @@ class CliClaudeRunner:
             raise ClaudeTimeout(
                 f"claude call exceeded {invocation.timeout_seconds}s in {invocation.working_directory}"
             ) from error
-        return parse_claude_output(completed.returncode, completed.stdout)
+        return parse_claude_output(completed.returncode, completed.stdout, completed.stderr)
 
 
 def _looks_like_usage_limit(document: dict, final_text: str) -> bool:

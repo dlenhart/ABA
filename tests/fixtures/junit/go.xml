@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+	<testsuite name="example.com/recipes" tests="2" failures="1" errors="0" id="0" hostname="x" time="0.003" timestamp="2026-12-14T10:00:00Z">
+		<testcase name="TestAdd" classname="example.com/recipes" time="0.000"></testcase>
+		<testcase name="TestRemove" classname="example.com/recipes" time="0.000">
+			<failure message="Failed" type="">recipes_test.go:20: expected 0</failure>
+		</testcase>
+	</testsuite>
+</testsuites>

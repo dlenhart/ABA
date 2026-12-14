@@ -1,0 +1,235 @@
+{
+  "$defs": {
+    "Approval": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "title": "At",
+          "type": "string"
+        },
+        "by": {
+          "title": "By",
+          "type": "string"
+        },
+        "plan_hash": {
+          "title": "Plan Hash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "by",
+        "at",
+        "plan_hash"
+      ],
+      "title": "Approval",
+      "type": "object"
+    },
+    "Item": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Acceptance",
+          "type": "array"
+        },
+        "depends_on": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "acceptance"
+      ],
+      "title": "Item",
+      "type": "object"
+    },
+    "RunCommands": {
+      "additionalProperties": false,
+      "description": "Shell commands run inside the workbench. Test commands must write JUnit XML to $ABA_REPORT_PATH.",
+      "properties": {
+        "acceptance_tests": {
+          "title": "Acceptance Tests",
+          "type": "string"
+        },
+        "build": {
+          "title": "Build",
+          "type": "string"
+        },
+        "install": {
+          "title": "Install",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "string"
+        },
+        "stop": {
+          "title": "Stop",
+          "type": "string"
+        },
+        "unit_tests": {
+          "title": "Unit Tests",
+          "type": "string"
+        }
+      },
+      "required": [
+        "install",
+        "build",
+        "start",
+        "stop",
+        "unit_tests",
+        "acceptance_tests"
+      ],
+      "title": "RunCommands",
+      "type": "object"
+    },
+    "Scenario": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "expected": {
+          "title": "Expected",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Steps",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "description",
+        "steps",
+        "expected"
+      ],
+      "title": "Scenario",
+      "type": "object"
+    },
+    "Service": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "enum": [
+            "postgres",
+            "redis"
+          ],
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "title": "Service",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A validated plan. Construction fails with `PlanInvalid` on any broken rule.",
+  "properties": {
+    "app_kind": {
+      "enum": [
+        "web",
+        "cli",
+        "api"
+      ],
+      "title": "App Kind",
+      "type": "string"
+    },
+    "approved": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Approval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/Item"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "run": {
+      "$ref": "#/$defs/RunCommands"
+    },
+    "scenarios": {
+      "items": {
+        "$ref": "#/$defs/Scenario"
+      },
+      "title": "Scenarios",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "services": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Service"
+      },
+      "title": "Services",
+      "type": "array"
+    },
+    "toolchains": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Toolchains",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "app_kind",
+    "toolchains",
+    "run",
+    "items",
+    "scenarios"
+  ],
+  "title": "Plan",
+  "type": "object"
+}

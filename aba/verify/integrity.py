@@ -12,10 +12,9 @@ ABSENT = "absent"
 
 # Only the parts of `.git` that can make git run code or change what it does; objects and refs
 # change with every legitimate commit.
+GIT_EXECUTION_TARGETS: tuple[str, ...] = (".git/config", ".git/hooks", ".git/info")
 INTEGRITY_TARGETS: tuple[str, ...] = (
-    ".git/config",
-    ".git/hooks",
-    ".git/info",
+    *GIT_EXECUTION_TARGETS,
     ".claude",
     "CLAUDE.md",
     "aba",

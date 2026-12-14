@@ -382,9 +382,58 @@ line. A missing or unparseable status is a step failure (never a pass).
 *Added from the agent harness engineering review.* Every agent call appends one JSON line to
 `aba/runs/<run-id>/calls.jsonl`: run id, item, round, role, start time, duration, exit code, turns,
 input/output tokens, cost estimate, model, permission denials (tool names), and status line. The
-exact prompt and instructions file sent are saved beside it (`aba/runs/<run-id>/prompts/`). All of
+exact prompt sent is saved beside it (`aba/runs/<run-id>/prompts/`); the instructions file, which
+contains the user's private `CLAUDE.md`, is archived once per distinct content in the control
+directory (`runs/<run-id>/instructions-<hash>.md`), and each committed prompt file names its hash. All of
 it is local, from what `claude -p --output-format json` already returns. `REPORT.md` and
 `BLOCKED.md` include a summary: rounds per item, time and cost per role, denials, blocks.
+
+### Conventions settled in Plan 2
+
+- **Test reports:** the plan's `unit_tests` and `acceptance_tests` commands must write JUnit XML to
+  the path in `$ABA_REPORT_PATH` (under `/aba-reports` in the workbench, a mount outside the repo).
+  The driver clears the report, runs the command, and reads the report itself.
+- **Acceptance tests** live in `tests/acceptance/<item id>/`, and each test's name contains its
+  scenario id in brackets, e.g. `[S3] recipe survives a restart`. The acceptance command must be
+  self-contained: it starts and stops the app itself (e.g. Playwright's `webServer`).
+- **Commits per step:** `aba: start run <id>`, `aba: begin <item> r<n> <role>` (with the in-progress
+  marker), then `aba: <item> r<n> <role> -> <outcome>`. On resume, a marker means the step was cut
+  off: its changes are discarded (`aba: discard cut-off …`) and it runs again.
+- **Step failures** (timeout, unreadable output, a status line that isn't first, a forbidden change,
+  3+ permission denials) discard the agent's changes and are retried twice; findings go to
+  `aba/rounds/<item>/<n>-<role>-failed-<attempt>.md` and are fed to the retry.
+- **Dangerous git settings** refused at startup: `filter.*`, `core.fsmonitor`, `core.hooksPath`,
+  `core.sshCommand`, `core.pager`, `core.editor`, `core.askpass`, `core.gitProxy`,
+  `sequence.editor`, `diff.external`, `gpg.program`, `credential.helper`,
+  `uploadpack.packObjectsHook`, `include.*`, `includeIf.*`, `merge.*.driver`, `diff.*.textconv`,
+  `diff.*.command`, and any non-sample hook.
+- **Tampering with git's own files** (`.git/config`, hooks, `.git/info`) during a run stops the
+  run immediately rather than counting as a step failure, since even discarding would need git.
+- **Control directory:** `~/.aba/control/<repo slug>-<8 hex of a hash of the repo directory's
+  device and inode>/` (inode, not path, so case variants of the path share it). The run lock is
+  `.git/aba-run.lock` in the target repo, for the same reason.
+- **Trust across runs** (*from the Plan 2 review*): the git-execution part of every accepted
+  integrity baseline is saved to `trusted-git-files.json` in the control directory. A run refuses
+  to start if `.git/config`, hooks, or `.git/info` differ from it (delete the file after inspecting
+  to accept your own change). Startup also requires `.git` to be a plain directory and checks repo
+  git config against an **allowlist** of keys a fresh repo uses (`core.worktree`, for example, would
+  redirect `reset --hard` and `clean` to another directory).
+- **The committed state is the truth:** on start, state is read from `HEAD:aba/state.json`, not the
+  working tree; a step lands only when its commit does. Resuming a cut-off step first saves every
+  uncommitted change with `git stash` (never deletes them), then discards and re-runs the step.
+- **After gates:** test runs execute agent-written code, so protected paths are verified again
+  before the driver writes anything (a change makes the step fail and is discarded), files the
+  test run created are put back rather than committed, and the plan's hash is re-checked before
+  every commit. Discards are checked against the pre-step baseline, never blindly trusted.
+- **Acceptance tests count only from their owner's folder:** a scenario's test must report a
+  location (JUnit `file`, else `classname`) under `tests/acceptance/<owner item>/`.
+- **Required of Plan 3 (runtime):** a "quiesce workbench" step after every agent call and before
+  every gate, ending processes the agent left running (`docker exec` sessions, dev servers) so
+  nothing writes into the repo or `/aba-reports` between checks.
+- **Required of Plan 5 (planning):** the acceptance test runner's configuration lives inside
+  `tests/acceptance/` (protected) and the plan's `acceptance_tests` command points at it, so the
+  coder can't change which tests run or how they're reported. Remaining gap, accepted: the runner
+  still executes in a dependency tree the coder controls (e.g. `node_modules`).
 
 ### Driver testing
 

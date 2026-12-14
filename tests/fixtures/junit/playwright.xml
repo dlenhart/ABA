@@ -1,0 +1,12 @@
+<testsuites id="" name="" tests="3" failures="0" skipped="1" errors="0" time="4.2">
+<testsuite name="I1/add.spec.ts" timestamp="2026-12-14T10:00:00" hostname="chromium" tests="3" failures="0" skipped="1" time="3.1" errors="0">
+<testcase name="[S1] adding a recipe shows it in the list" classname="I1/add.spec.ts" time="1.2">
+</testcase>
+<testcase name="[S1] empty title is rejected" classname="I1/add.spec.ts" time="0.9">
+</testcase>
+<testcase name="[S9] not yet" classname="I1/add.spec.ts" time="0">
+<skipped>
+</skipped>
+</testcase>
+</testsuite>
+</testsuites>

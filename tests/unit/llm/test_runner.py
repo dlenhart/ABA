@@ -115,3 +115,24 @@ def test_child_environment_drops_secrets_and_keeps_login_variables():
     assert "SSH_AUTH_SOCK" not in environment
     assert "CLAUDE_CODE_MESSAGING_TOKEN" not in environment
     assert environment["CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS"] == "0"
+
+
+def test_unreadable_output_includes_stderr():
+    with pytest.raises(ClaudeOutputUnreadable, match="login expired"):
+        parse_claude_output(1, "", "Error: login expired, run claude /login")
+
+
+def test_settings_inside_repo_refused(tmp_path, monkeypatch):
+    import subprocess
+
+    from aba.llm.runner import CliClaudeRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    settings = repo / "settings.json"
+    settings.write_text("{}")
+    instructions = tmp_path / "instructions.md"
+    instructions.write_text("x")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("claude must not be started"))
+    with pytest.raises(ValueError, match="outside"):
+        CliClaudeRunner().run(invocation(working_directory=repo, settings_path=settings, instructions_path=instructions))
