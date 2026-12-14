@@ -1,6 +1,6 @@
 schema_version: 1
 app_kind: web
-toolchains: [node@22]
+
 services:
   - {name: postgres, version: "16"}
 run:

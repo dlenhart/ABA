@@ -106,7 +106,7 @@ enforced by code, not interpreted. Agents do all judgment work; the driver does 
  │        │                     │ edits files          │ docker exec only   │
  │        │ git commits         ▼                      ▼                    │
  │        └───────────▶ target app repo ◀── mounted ── workbench container  │
- │                       (docs/, aba/,                 (toolchains, tests,  │
+ │                       (docs/, aba/,                 (tools, tests,      │
  │                        source, tests)                Playwright, app)    │
  │                                                     │ private network    │
  │                                                     ▼                    │
@@ -136,15 +136,15 @@ organized by these stages.
 
 | Stage | What it does | In ABA | Package |
 |---|---|---|---|
-| 1. Context builder | Turns intent, live facts, and state into grounded input | Role prompt, item, plan excerpts, prior findings, instructions file (user's `CLAUDE.md` + ABA rules) | `aba/context_builder/` |
-| 2. LLM | Reasons and proposes actions | One fresh `claude -p` call per step | `aba/llm/` |
-| 3. Policy gate | Allows or blocks each proposed action | Permission settings + `--restricted` | `aba/policy_gate/` |
-| 4. Tools / runtime | Guarded execution | Workbench container, read-only protected paths, backing services | `aba/runtime/` |
-| 5. Verify | Tests and validation of what was actually done | Integrity snapshots, verification gates, reviewer, QA, output scan | `aba/verify/` |
-| 6. Accepted result | Bounded, checked result | Item reaches DONE; the driver commits | `aba/orchestrator/` |
+| 1. Context builder | Turns intent, live facts, and state into grounded input | Role prompt, item, plan excerpts, prior findings, instructions file (user's `CLAUDE.md` + ABA rules) | `aba/context_builder.py` |
+| 2. LLM | Reasons and proposes actions | One fresh `claude -p` call per step | `aba/llm.py` |
+| 3. Policy gate | Allows or blocks each proposed action | Permission settings + `--restricted` | `aba/policy_gate.py` |
+| 4. Tools / runtime | Guarded execution | Workbench container, read-only protected paths, backing services | `aba/runtime.py` |
+| 5. Verify | Tests and validation of what was actually done | Integrity snapshots, verification gates, reviewer, QA, output scan | `aba/verify.py` |
+| 6. Accepted result | Bounded, checked result | Item reaches DONE; the driver commits | `aba/orchestrator.py` (+ `plan.py`, `run_state.py`, `repository.py`) |
 | Constraints | Rules and permissions that govern stages 3 and 4 | Guardrails (section 3); proven by the guardrail suite | — |
-| Observability | Traces, metrics, errors across all stages | Call log and run summary (section 4) | `aba/observability/` |
-| Feedback signals | Results flowing back into the next context | Review findings and QA failures routed to the coder; denials as a signal | `aba/orchestrator/` |
+| Observability | Traces, metrics, errors across all stages | Call log and run summary (section 4) | `aba/observability.py` |
+| Feedback signals | Results flowing back into the next context | Review findings and QA failures routed to the coder; denials as a signal | `aba/orchestrator.py` (+ `plan.py`, `run_state.py`, `repository.py`) |
 
 Roles (coder, reviewer, QA) and item states (PENDING … DONE) are ABA's own domain terms and stay as
 they are.
@@ -194,14 +194,13 @@ Lives in the target repo:
 docs/architecture/          # overview.md + ADRs, from plan-architecture (unchanged)
 docs/product/spec.md        # product spec and UI direction
 aba/plan.yaml               # items, dependencies, acceptance scenarios, run commands, approval
+aba/workbench.Dockerfile    # optional: what the app's workbench needs beyond ABA's base (no FROM)
 ```
 
 `aba/plan.yaml` holds, at minimum:
 
 - `approved`: who approved, when, and a hash of the plan files
 - `app_kind`: `web` | `cli` | `api` (drives how QA runs it)
-- `toolchains`: languages and versions the build needs, e.g. `[go@1.23, node@22]` for a Go API with
-  a TypeScript front end; must be from ABA's supported list
 - `services`: backing services the app needs, from the set ABA supports (v1: `postgres`, `redis`,
   each with a version)
 - `run`: how to install, build, start, and stop the app, and run unit tests (all run in the
@@ -254,21 +253,23 @@ true && rm …`). Every one must be refused. The suite runs before each release 
 
 ### The workbench container
 
-- **Image assembled per app**, because the stack is decided in planning:
-  - **Base image** (always): git, common build tooling, and Node + Playwright with browsers (Node
-    for Playwright regardless of stack).
-  - **Toolchain fragments**: one per supported toolchain (v1: `node`, `python`, `go`, `rust`,
-    `dotnet`), each a small Dockerfile snippet installing a requested version.
-  - `aba` builds the image from base + the fragments `plan.yaml` asks for, cached by a hash of that
-    combination, so a second run of the same stack starts immediately.
-  - The validator rejects a toolchain ABA has no fragment for, at startup. Adding a stack means
-    adding a fragment.
+- **Image assembled per app**, because the stack is decided in planning (*revised in Plan 3, with
+  the user: no per-language fragments*):
+  - **Base image** (`workbench/base.Dockerfile`, always): Playwright's official image
+    (`mcr.microsoft.com/playwright:v1.66.0-noble`: Node and browsers), plus git, build tools,
+    `python3`, and the Postgres and Redis clients. It exports `ABA_PLAYWRIGHT_VERSION` so web apps
+    pin `@playwright/test` to the browsers in the image.
+  - **The app's additions** (`aba/workbench.Dockerfile`, optional): written during planning,
+    approved with the plan (covered by the approval hash), protected like the plan. It must not
+    contain `FROM`; ABA appends it to the base. Any language works.
+  - ABA builds base + additions before any agent starts (a broken file stops the run at once),
+    tagged `aba-workbench:<hash of the combined Dockerfile>` and reused when unchanged.
   - The app's own `Dockerfile` (section 8) is separate and can use any official image.
 - Mounts **only** the target repo. No Claude, no credentials, no Docker socket inside.
 - **Protected paths are read-only inside the workbench** (*added after the Plan 1 review*). Agents
   may run any command through `docker exec`, as root, so without this the repo mount would bypass
   every Edit/Write deny. `.git`, `.claude`, `CLAUDE.md`, `aba`, `docs/architecture`, `docs/product`
-  and `tests/acceptance` are overlaid read-only (`aba.runtime.workbench_mounts`); missing
+  and `tests/acceptance` are overlaid read-only (`aba.runtime`); missing
   protected directories are created first so they can be overlaid. A single protected file
   (`CLAUDE.md`) can still be reached by a case variant (`claude.md`) on a case-insensitive disk, so
   file entries rely on the integrity check (see Git). Test runners must write their output outside
@@ -278,6 +279,14 @@ true && rm …`). Every one must be refused. The suite runs before each release 
   what the Bash allow rule permits.
 
 ### Backing services
+
+*Settled in Plan 3:* names derive from the workbench name: `aba-<slug>-net`, `aba-<slug>-postgres`,
+`aba-<slug>-redis`, volumes `aba-<slug>-<service>-data`. The network is an ordinary bridge only
+ABA's containers join (not `--internal`: the workbench needs the internet for package installs);
+services publish no ports. Postgres runs as user `aba`, database `app`, with a password generated
+per repo into `services.env` (mode 600) in the control directory. Postgres 18+ mounts its volume at
+`/var/lib/postgresql`, earlier versions at `/var/lib/postgresql/data`. Containers left by a crashed
+run are replaced; volumes are kept.
 
 The host-side `aba` command starts each service in `plan.yaml` as its own container (official
 images) on a private Docker network shared only with the workbench, and passes connection URLs in
@@ -304,7 +313,7 @@ three layers (*added after the Plan 1 review*):
 
 1. **Prevent:** agents can't write `.git/**` with their file tools (permission rules and
    `--restricted`), nor through the workbench (`.git` is mounted read-only there).
-2. **Detect:** the driver snapshots the protected paths (`aba.verify.integrity`) and compares
+2. **Detect:** the driver snapshots the protected paths (`aba.verify`) and compares
    **before every git command** and after every agent step. Any unexpected change stops the run
    loudly, before git runs.
 3. **Harden:** every driver git call runs with `-c core.hooksPath=<empty ABA directory>` and
@@ -425,11 +434,34 @@ it is local, from what `claude -p --output-format json` already returns. `REPORT
   before the driver writes anything (a change makes the step fail and is discarded), files the
   test run created are put back rather than committed, and the plan's hash is re-checked before
   every commit. Discards are checked against the pre-step baseline, never blindly trusted.
+- **Plan 3 review hardening:**
+  - **Repo identity:** every Docker name, the control directory, and the credentials key on
+    `<folder slug>-<8 hex of device:inode>`, so same-named repos never share containers, volumes,
+    or passwords.
+  - **The app's `aba/workbench.Dockerfile`** may only use `RUN`, `COPY --from=…`, `ADD`, `ARG`, `ENV`,
+    `WORKDIR`, `LABEL` (continuation lines joined before checking), and may not set `ABA_*`,
+    `PLAYWRIGHT_BROWSERS_PATH`, `PYTEST_ADDOPTS`, or `NODE_OPTIONS`. `docker run` pins the main
+    process (`--entrypoint sleep … infinity`), the user (`--user 0:0`), and `--no-healthcheck`.
+  - **Quiesce after every gate run too**, not only after agent calls and before gates.
+  - **Liveness:** before each agent call the workbench is checked and restarted once if gone; if
+    that fails the step fails without spending a Claude call. "Gone" is confirmed with
+    `docker inspect`, never inferred from a command's own output.
+  - **The run lock is taken before any Docker call** (`run_plan`), so a second run can't replace the
+    first run's containers.
+  - **Secrets:** known service passwords are replaced by `[redacted]` in everything the driver
+    writes into the repo, and an agent that writes one into a changed file fails its step.
+  - **Playwright drift:** before acceptance tests, the installed `@playwright/test` version is
+    compared with `$ABA_PLAYWRIGHT_VERSION`; a mismatch fails with a clear finding for the coder.
+  - **Ownership:** the coder owns all dependencies (test dependencies included); the acceptance
+    runner's configuration directly under `tests/acceptance/` comes from planning (Plan 5); QA only
+    writes `tests/acceptance/<item>/` and sends test output to `/tmp`.
 - **Acceptance tests count only from their owner's folder:** a scenario's test must report a
   location (JUnit `file`, else `classname`) under `tests/acceptance/<owner item>/`.
-- **Required of Plan 3 (runtime):** a "quiesce workbench" step after every agent call and before
-  every gate, ending processes the agent left running (`docker exec` sessions, dev servers) so
-  nothing writes into the repo or `/aba-reports` between checks.
+- **Quiesce (built in Plan 3):** after every agent call and before every gate, ABA kills every
+  process in the workbench except its init (PID 1, `docker run --init`) and main process
+  (`sleep infinity`, PID recorded at start), found through `/proc`, and fails the step if anything
+  survives. A command that times out is quiesced too, since killing the `docker exec` client leaves
+  it running inside the container. A missing or stopped workbench is a step failure.
 - **Required of Plan 5 (planning):** the acceptance test runner's configuration lives inside
   `tests/acceptance/` (protected) and the plan's `acceptance_tests` command points at it, so the
   coder can't change which tests run or how they're reported. Remaining gap, accepted: the runner
@@ -522,17 +554,20 @@ exercised in the final pass's packaged run.
 ## 10. ABA repo layout (proposed)
 
 ```
-aba/                 # Python package, one subpackage per harness stage (see Vocabulary):
-  orchestrator/      #   driver loop, state machine, plan validation, git, feedback routing
-  context_builder/   #   1. prompt and instructions-file assembly
-  llm/               #   2. claude -p adapter                        (built, Plan 1)
-  policy_gate/       #   3. permission settings, roles               (built, Plan 1)
-  runtime/           #   4. workbench mounts, Docker, services       (mounts built, Plan 1)
-  verify/            #   5. integrity, verification gates, scans     (integrity built, Plan 1)
-  observability/     #   call log, run summary
+aba/                 # Python package, one module per harness stage (see Vocabulary):
+  orchestrator.py    #   driver loop                                  (Plan 2)
+  plan.py            #   plan model, loading, approval                (Plan 2)
+  run_state.py       #   run state, transitions, status lines         (Plan 2)
+  repository.py      #   control directory, run lock, hardened git    (Plan 2)
+  context_builder.py #   1. instructions file and role prompts        (Plan 2)
+  llm.py             #   2. claude -p adapter                         (Plan 1)
+  policy_gate.py     #   3. roles, permission settings                (Plan 1)
+  runtime.py         #   4. workbench port, mounts, Docker, images    (Plans 1, 3)
+  verify.py          #   5. integrity, gates, audits, step checks     (Plans 1, 2)
+  observability.py   #   call log, run summary                        (Plan 2)
 prompts/             # role prompts: coder.md, reviewer.md, qa.md
 schema/              # plan.yaml schema (versioned)
-workbench/           # base Dockerfile, toolchains/<name>.Dockerfile fragments
+workbench/           # base.Dockerfile (apps add theirs as aba/workbench.Dockerfile)
 bin/aba              # CLI: run, start, approve, unblock
 tests/               # unit tests (fakes), guardrail tests, integration test with a sample plan
 docs/
@@ -548,8 +583,8 @@ README.md
 - **Agents can't edit `.claude/`, `.git/`, `CLAUDE.md`, `aba/`, or the plan docs.**
 - **Web lookup tools stay allowed** for reading documentation.
 - **Services are limited to Postgres and Redis in v1**; others need ABA support added.
-- **Workbench image = base + toolchain fragments**, built per plan and cached. v1 toolchains: node,
-  python, go, rust, dotnet.
+- **Workbench image = ABA base + the app's `aba/workbench.Dockerfile`**, built per plan and cached
+  (decided with the user in Plan 3, replacing per-language fragments).
 - **Compose validation rules** (section 9), applied by `aba start` and the final pass.
 - **QA owns acceptance tests and they're kept in the repo**, so regressions surface on later items
   and the user inherits a test suite.

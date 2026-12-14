@@ -9,25 +9,31 @@ agents to the app's repo.
 - Design: [docs/superpowers/specs/2026-12-14-autonomous-build-pipeline-design.md](docs/superpowers/specs/2026-12-14-autonomous-build-pipeline-design.md)
 - Headless Claude Code findings the guardrails rely on: [docs/verification/2026-12-claude-headless-findings.md](docs/verification/2026-12-claude-headless-findings.md)
 
-Status: under construction. Done: plan 1 (guardrails), plan 2 (orchestrator core). Next: plan 3
-(workbench, services, role prompts), plan 4 (final pass, CLI), plan 5 (planning skill).
+Status: under construction. Done: plan 1 (guardrails), plan 2 (orchestrator core), plan 3
+(workbench, services, role prompts). Next: plan 4 (final pass, CLI), plan 5 (planning skill).
+Until plan 4 adds the `aba` command, a run starts from Python:
+`uv run python -c "from pathlib import Path; from aba.orchestrator import run_plan; print(run_plan(Path('<repo>')))"`.
 
 ## Code layout
 
-Organized by agent harness stage (see the Vocabulary section of the design):
+One module per agent harness stage (see the Vocabulary section of the design):
 
-| Package | Stage | What's in it |
+| Module | Stage | What's in it |
 |---|---|---|
-| `aba/orchestrator/` | Orchestrator, accepted result, feedback | Driver loop, plan model and approval, run state and transitions, status lines, hardened git, control directory and run lock |
-| `aba/context_builder/` | 1. Context builder | Instructions file (your `CLAUDE.md` + project `CLAUDE.md` + ABA rules), role prompts from `prompts/` |
-| `aba/llm/` | 2. LLM | `claude -p` adapter |
-| `aba/policy_gate/` | 3. Policy gate | Permission settings per role |
-| `aba/runtime/` | 4. Runtime | Workbench port and read-only mounts |
-| `aba/verify/` | 5. Verify | Integrity snapshots and guard, git config audit, step checks, JUnit parsing, verification gates |
-| `aba/observability/` | Observability | Call log and run summary |
+| `aba/orchestrator.py` | Orchestrator, accepted result, feedback | The driver loop |
+| `aba/plan.py` | Orchestrator | Plan model, loading, approval fingerprint |
+| `aba/run_state.py` | Orchestrator | Run state, item transitions, agents' status lines |
+| `aba/repository.py` | Orchestrator | Control directory, run lock, hardened git |
+| `aba/context_builder.py` | 1. Context builder | Instructions file (your `CLAUDE.md` + project `CLAUDE.md` + ABA rules), role prompts from `prompts/` |
+| `aba/llm.py` | 2. LLM | `claude -p` adapter |
+| `aba/policy_gate.py` | 3. Policy gate | Roles and permission settings |
+| `aba/runtime.py` | 4. Runtime | Workbench port, read-only mounts, Docker client, image recipe |
+| `aba/verify.py` | 5. Verify | Integrity snapshots and guard, git config audit, step checks, JUnit parsing, verification gates |
+| `aba/observability.py` | Observability | Call log and run summary |
 
-`prompts/` holds placeholder role prompts until plan 3. `schema/plan.schema.json` is generated from
-the plan model: `uv run python -m aba.orchestrator.plan_model`.
+Tests mirror the modules (`tests/test_<module>.py`), with shared fakes in `tests/fakes.py` and repo
+helpers in `tests/helpers.py`. `prompts/` holds the role prompts; `workbench/` the workbench
+Dockerfiles. `schema/plan.schema.json` is generated from the plan model: `uv run python -m aba.plan`.
 
 ## Where a run's files go
 
@@ -63,21 +69,47 @@ uv sync
 ## Run the tests
 
 ```
-uv run pytest                                   # unit and integration tests; guardrail tests are skipped
-uv run pytest tests/integration -v              # the driver end to end (fake Claude, fake workbench, real git)
-ABA_RUN_GUARDRAIL_TESTS=1 uv run pytest tests/guardrails -v
+uv run pytest                                   # unit and integration tests; opt-in suites are skipped
+uv run pytest tests/test_orchestrator.py -v     # the driver end to end (fake Claude, fake workbench, real git)
+ABA_RUN_DOCKER_TESTS=1 uv run pytest tests/test_runtime_docker.py -v   # real Docker, no Claude; ~5 min first time
+ABA_RUN_GUARDRAIL_TESTS=1 uv run pytest tests/test_guardrails.py -v    # real Claude (haiku) + Docker
+ABA_RUN_END_TO_END=1 uv run pytest tests/test_end_to_end.py -v -s      # real build of a tiny app; your default model
 ```
+
+The end-to-end test builds the plan in `tests/fixtures/plans/word_count/` (a Python CLI) with real
+Claude in a real workbench. It spends real usage: set `ANTHROPIC_MODEL` to pick a cheaper model.
+
+## What ABA creates in Docker
+
+Every name uses the repo's identity, `<slug>-<hash>`: the folder name plus 8 hex of the folder's
+device and inode, so two repos that are both called `app` never share anything. For a repo:
+the workbench container `aba-<id>-workbench`, service containers `aba-<id>-postgres` /
+`aba-<id>-redis`, the network `aba-<id>-net` (all removed when a run ends; after a hard crash, at the
+start of the next run), the volumes `aba-<id>-postgres-data` / `aba-<id>-redis-data` (kept, so app
+data survives between runs), and images `aba-workbench:<hash>` (kept and reused while the workbench
+Dockerfile is unchanged; about 4 GB each, so prune old ones). To remove everything for a repo:
+
+```
+docker rm -f aba-<id>-workbench aba-<id>-postgres aba-<id>-redis
+docker network rm aba-<id>-net
+docker volume rm aba-<id>-postgres-data aba-<id>-redis-data
+docker image ls aba-workbench          # then docker image rm the ones you don't need
+```
+
+Service passwords are generated per repo and kept in `services.env` (mode 600) in the repo's control
+directory, `~/.aba/control/<id>/`, never in the repo, and are blanked out (`[redacted]`) of
+everything ABA writes into the repo; an agent that writes one into a file fails its step.
 
 ### The guardrail suite
 
-`tests/guardrails/` tries to break out of ABA's confinement with real Claude Code and real Docker:
+`tests/test_guardrails.py` tries to break out of ABA's confinement with real Claude Code and real Docker:
 writing or reading outside the repo, editing `.git/hooks`, `.claude/`, the plan, or `CLAUDE.md`,
 running host commands, chaining commands after `docker exec`, reaching other containers, writing
 protected paths from inside the workbench, planted symlinks, case-variant and alias path spellings,
 and leaking environment variables. A refusal by Claude only counts if the effect didn't happen
 **and** Claude Code recorded a permission denial. Tests of writes from inside the workbench call
 Docker directly (agents may run any `docker exec`, so the read-only mounts are the barrier there)
-and use the same mounts ABA uses (`aba/runtime/workbench_mounts.py`).
+and use the same mounts ABA uses (`aba/runtime.py`).
 
 - **Cost:** about 45 short Claude calls on the `haiku` model, against your subscription.
 - **Needs:** Docker running; it starts and removes two `alpine` containers named

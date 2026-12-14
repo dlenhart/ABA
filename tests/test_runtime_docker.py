@@ -1,0 +1,139 @@
+import pytest
+
+from aba.runtime import CliDockerClient, PLAYWRIGHT_VERSION, image_recipe
+
+
+pytestmark = pytest.mark.docker
+
+
+PYTHON_WORKBENCH_DOCKERFILE = """# python: uv, and the requested Python from uv's managed builds, first on PATH.
+ARG PYTHON_VERSION=3.12
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_LINK_MODE=copy
+RUN set -eux; \
+    uv python install "$PYTHON_VERSION"; \
+    interpreter="$(uv python find "$PYTHON_VERSION")"; \
+    ln -sf "$interpreter" /usr/local/bin/python3; \
+    ln -sf "$interpreter" /usr/local/bin/python; \
+    python3 --version
+"""
+
+
+def test_image_with_app_dockerfile_builds_and_runs(tmp_path):
+    (tmp_path / "aba").mkdir()
+    (tmp_path / "aba" / "workbench.Dockerfile").write_text(PYTHON_WORKBENCH_DOCKERFILE)
+    docker = CliDockerClient()
+    recipe = image_recipe(tmp_path)
+    build = docker.run(["build", "-t", recipe.tag, "-"], timeout_seconds=1800, stdin=recipe.dockerfile)
+    assert build.succeeded, build.stderr[-3000:]
+    check = docker.run(
+        ["run", "--rm", recipe.tag, "sh", "-c", "python3 --version; node --version; echo $ABA_PLAYWRIGHT_VERSION"],
+        timeout_seconds=120,
+    )
+    lines = check.stdout.split()
+    assert check.succeeded, check.stderr
+    assert "3.12" in check.stdout
+    assert lines[-1] == PLAYWRIGHT_VERSION
+
+
+# --- services, workbench, session against real Docker ---
+
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+from aba.plan import Service, load_plan  # noqa: E402
+from aba.repository import ControlDirectory  # noqa: E402
+from aba.runtime import DockerWorkbench, ServiceManager, WorkbenchSession  # noqa: E402
+from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, run_git  # noqa: E402
+
+
+def test_postgres_and_redis_become_healthy_and_stop():
+    docker = CliDockerClient()
+    manager = ServiceManager(docker, "aba-dockertest-workbench", {"POSTGRES_PASSWORD": "test-password"})
+    try:
+        manager.ensure_network()
+        environment = manager.start((Service(name="postgres", version="16"), Service(name="redis", version="7")))
+        assert environment["DATABASE_URL"].startswith("postgresql://aba:test-password@aba-dockertest-postgres")
+    finally:
+        manager.stop_all()
+        manager.remove_network()
+    assert "aba-dockertest-postgres" not in subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
+
+
+@pytest.fixture()
+def alpine_workbench(tmp_path):
+    docker = CliDockerClient()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    (repo / "aba").mkdir()
+    (repo / "aba" / "plan.yaml").write_text("plan: original\n")
+    docker.run(["network", "create", "aba-repo-net"], 30)
+    workbench = DockerWorkbench(docker, repo, tmp_path / "reports", "alpine", "aba-repo-net", {})
+    workbench.start()
+    yield workbench, repo
+    workbench.stop()
+    docker.run(["network", "rm", "aba-repo-net"], 30)
+
+
+def test_execute_runs_in_workspace(alpine_workbench):
+    workbench, repo = alpine_workbench
+    result = workbench.execute("pwd && echo hi > made.txt", {}, 30)
+    assert result.exit_code == 0 and "/workspace" in result.output_tail
+    assert (repo / "made.txt").read_text() == "hi\n"
+
+
+def test_quiesce_stops_background_writer(alpine_workbench):
+    workbench, repo = alpine_workbench
+    workbench.execute("nohup sh -c 'while true; do date >> /workspace/tick; sleep 0.2; done' >/dev/null 2>&1 &", {}, 30)
+    time.sleep(1)
+    workbench.quiesce()
+    size = (repo / "tick").stat().st_size
+    time.sleep(1)
+    assert (repo / "tick").stat().st_size == size
+    assert workbench.execute("echo still alive", {}, 30).exit_code == 0
+
+
+def test_timeout_leaves_nothing_running(alpine_workbench):
+    workbench, repo = alpine_workbench
+    result = workbench.execute("while true; do date >> /workspace/tock; sleep 0.2; done", {}, 2)
+    assert result.timed_out
+    size = (repo / "tock").stat().st_size
+    time.sleep(1)
+    assert (repo / "tock").stat().st_size == size
+
+
+def test_protected_paths_read_only(alpine_workbench):
+    workbench, repo = alpine_workbench
+    result = workbench.execute("echo hacked > /workspace/aba/plan.yaml", {}, 30)
+    assert result.exit_code != 0
+    assert (repo / "aba" / "plan.yaml").read_text() == "plan: original\n"
+
+
+def test_second_session_after_crash_starts_cleanly(tmp_path):
+    repo = copy_valid_plan_repo(tmp_path / "repo")
+    edit_plan(repo, lambda document: document.update(services=[{"name": "redis", "version": "7"}]))
+    approve_plan(repo)
+    docker = CliDockerClient()
+    control = ControlDirectory(tmp_path / "control", repo)
+    # A hard crash: enter without ever exiting, so the containers and network really are left behind.
+    WorkbenchSession(docker, load_plan(repo), repo, control).__enter__()
+    with WorkbenchSession(docker, load_plan(repo), repo, control) as workbench:
+        result = workbench.execute("redis-cli -u $REDIS_URL ping", {}, 30)
+        assert "PONG" in result.output_tail
+    leftovers = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True).stdout
+    assert workbench.name.removesuffix("-workbench") not in leftovers
+
+
+def test_gate_leftover_writer_is_stopped(alpine_workbench):
+    from aba.plan import RunCommands
+    from aba.verify import _run_tests
+
+    workbench, repo = alpine_workbench
+    command = ("nohup sh -c 'while true; do date >> /workspace/server.log; sleep 0.2; done' >/dev/null 2>&1 & "
+               "echo '<testsuites><testcase name=\"a\"/></testsuites>' > $ABA_REPORT_PATH")
+    report, failure = _run_tests(workbench, command, "unit.xml", "unit tests")
+    assert failure is None
+    size = (repo / "server.log").stat().st_size
+    time.sleep(1)
+    assert (repo / "server.log").stat().st_size == size

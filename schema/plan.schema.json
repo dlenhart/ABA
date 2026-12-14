@@ -213,19 +213,11 @@
       },
       "title": "Services",
       "type": "array"
-    },
-    "toolchains": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Toolchains",
-      "type": "array"
     }
   },
   "required": [
     "schema_version",
     "app_kind",
-    "toolchains",
     "run",
     "items",
     "scenarios"

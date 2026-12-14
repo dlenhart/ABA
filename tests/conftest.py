@@ -2,14 +2,19 @@ import os
 
 import pytest
 
-GUARDRAIL_OPT_IN_VARIABLE = "ABA_RUN_GUARDRAIL_TESTS"
+# Marker → the environment variable that opts in. These suites spend real Claude usage or are slow.
+OPT_IN_MARKERS = {
+    "guardrail": "ABA_RUN_GUARDRAIL_TESTS",
+    "docker": "ABA_RUN_DOCKER_TESTS",
+    "end_to_end": "ABA_RUN_END_TO_END",
+}
 
 
 def pytest_collection_modifyitems(config, items):
-    """Guardrail tests spend real Claude usage, so they run only when explicitly requested."""
-    if os.environ.get(GUARDRAIL_OPT_IN_VARIABLE) == "1":
-        return
-    skip_guardrail = pytest.mark.skip(reason=f"set {GUARDRAIL_OPT_IN_VARIABLE}=1 to run")
-    for item in items:
-        if "guardrail" in item.keywords:
-            item.add_marker(skip_guardrail)
+    for marker, variable in OPT_IN_MARKERS.items():
+        if os.environ.get(variable) == "1":
+            continue
+        skip = pytest.mark.skip(reason=f"set {variable}=1 to run")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)

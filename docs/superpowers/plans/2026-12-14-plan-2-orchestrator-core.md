@@ -52,7 +52,7 @@ Plan 2 of 5. Out of scope here: real workbench image, Docker adapter, backing se
 
 - [ ] **Step 1: Implement `plan_model.py`.** Model validators enforce: ids match `IDENTIFIER_PATTERN`; item ids unique and not reserved; scenario ids unique; every `depends_on` names an item; no dependency cycles; every `acceptance` entry names a scenario; every scenario is owned by exactly one item; toolchains match `^(node|python|go|rust|dotnet)@[0-9][0-9.]*$`; no duplicate service names; every item has at least one acceptance scenario. Errors raise `PlanInvalid` with the offending id.
 - [ ] **Step 2: Implement `plan_loader.py`.** YAML via a `SafeLoader` subclass that raises `PlanInvalid` on duplicate mapping keys. `compute_plan_hash`: SHA-256 over (a) canonical JSON (`sort_keys=True`, no whitespace) of the plan document **without** its `approved` key, then (b) for every file under `docs/architecture/` and `docs/product/` in sorted relative-path order, the relative path, a NUL, and the bytes. Returns `"sha256:<hex>"`. `require_approved_plan` raises `PlanNotApproved` when `approved` is missing and `PlanChangedSinceApproval` when `approved.plan_hash != compute_plan_hash(repo)`.
-- [ ] **Step 3: Export the schema** with a small script `uv run python -m aba.orchestrator.plan_model` that writes `schema/plan.schema.json` from `Plan.model_json_schema()`.
+- [ ] **Step 3: Export the schema** with a small script `uv run python -m aba.plan` that writes `schema/plan.schema.json` from `Plan.model_json_schema()`.
 - [ ] **Step 4: Write tests:**
   - `test_valid_fixture_loads` (counts of items/scenarios match the fixture)
   - `test_rejects_duplicate_yaml_keys` (Review Focus 2)

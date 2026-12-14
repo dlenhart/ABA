@@ -1,0 +1,26 @@
+schema_version: 1
+app_kind: cli
+services: []
+run:
+  install: uv sync
+  build: "true"
+  start: "true"
+  stop: "true"
+  unit_tests: uv run pytest tests/unit --junitxml=$ABA_REPORT_PATH
+  acceptance_tests: uv run pytest tests/acceptance --junitxml=$ABA_REPORT_PATH
+items:
+  - id: I1
+    title: Count words in a file
+    description: >-
+      A command-line tool, `wordcount <path>`, that prints the number of words in a text file.
+      Words are separated by whitespace. A missing file is an error.
+    acceptance: [S1, S2]
+scenarios:
+  - id: S1
+    description: Counting the words in a file
+    steps: ["Create a file containing 'the quick brown fox'", "Run wordcount on it"]
+    expected: It prints 4 and exits with status 0
+  - id: S2
+    description: A missing file is reported
+    steps: ["Run wordcount on a path that doesn't exist"]
+    expected: It prints an error naming the path to stderr and exits with status 1

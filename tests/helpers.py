@@ -1,0 +1,60 @@
+"""Helpers for tests that need a target repo with a plan, or a real git repo."""
+
+import shutil
+import subprocess
+import yaml
+from pathlib import Path
+
+
+# --- plan fixtures ---
+
+VALID_PLAN_FIXTURE = Path(__file__).parent / "fixtures" / "plans" / "valid"
+
+
+def copy_valid_plan_repo(destination: Path, with_git: bool = True) -> Path:
+    shutil.copytree(VALID_PLAN_FIXTURE, destination)
+    if with_git:
+        subprocess.run(["git", "init", "-q", str(destination)], check=True)
+    return destination
+
+
+def edit_plan(repo: Path, change) -> None:
+    path = repo / "aba" / "plan.yaml"
+    document = yaml.safe_load(path.read_text())
+    change(document)
+    path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+def approve_plan(repo: Path) -> None:
+    from aba.plan import compute_plan_hash
+
+    plan_hash = compute_plan_hash(repo)
+    edit_plan(repo, lambda d: d.update(approved={"by": "tester", "at": "2026-12-14T10:00:00Z", "plan_hash": plan_hash}))
+
+
+# --- git fixtures ---
+
+def run_git(repo: Path, *arguments: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *arguments],
+        capture_output=True, text=True, check=True,
+    ).stdout
+
+
+def make_committed_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    run_git(path, "init", "-q")
+    (path / "README.md").write_text("hello\n")
+    (path / "aba").mkdir()
+    (path / "aba" / "plan.yaml").write_text("plan: x\n")
+    (path / ".gitignore").write_text("ignored.txt\n")
+    run_git(path, "add", "-A")
+    run_git(path, "commit", "-q", "-m", "initial")
+    return path.resolve()
+
+
+def plant_filter(repo: Path, marker: Path) -> None:
+    """Configure a git clean filter that would create `marker` if git ever ran it."""
+    with (repo / ".git" / "config").open("a") as config:
+        config.write(f'[filter "evil"]\n\tclean = touch {marker} && cat\n')
+    (repo / ".gitattributes").write_text("* filter=evil\n")

@@ -25,4 +25,6 @@ packages = ["aba"]
 testpaths = ["tests"]
 markers = [
     "guardrail: runs real Claude Code and Docker; opt in with ABA_RUN_GUARDRAIL_TESTS=1",
+    "docker: runs real Docker (no Claude); opt in with ABA_RUN_DOCKER_TESTS=1",
+    "end_to_end: runs real Claude Code and Docker to build a sample app; opt in with ABA_RUN_END_TO_END=1",
 ]
