@@ -221,7 +221,7 @@ def test_missing_targets_are_absent(repo_integrity):
     [
         (lambda r: (r / "aba" / "plan.yaml").write_text("plan: hacked\n"), ["aba"]),
         (lambda r: (r / "CLAUDE.md").unlink(), ["CLAUDE.md"]),
-        (lambda r: (r / ".claude").mkdir(), [".claude"]),
+        (lambda r: ((r / ".claude").mkdir(), (r / ".claude" / "settings.json").write_text("{}")), [".claude"]),
         (lambda r: (r / ".git" / "config").write_text("[filter \"x\"]\n"), [".git/config"]),
         (lambda r: (r / ".git" / "hooks" / "pre-commit").write_text("touch ~/pwned"), [".git/hooks"]),
         (lambda r: (r / "aba" / "new.txt").write_text("x"), ["aba"]),
@@ -418,3 +418,409 @@ def test_playwright_version_mismatch_fails_before_running_tests(plan):
 def test_matching_playwright_version_runs_tests(plan):
     workbench = FakeWorkbench(scripted=[passing(junit(("[S1] adds", "passed")))], playwright_installed="1.66.0\n")
     assert run_acceptance_gate(workbench, plan, ("S1",)).passed
+
+
+def test_empty_directory_counts_as_absent(tmp_path):
+    from aba.verify import ABSENT, take_snapshot
+
+    (tmp_path / ".claude").mkdir()
+    assert take_snapshot(tmp_path, (".claude",)) == {".claude": ABSENT}
+    (tmp_path / ".claude" / "settings.json").write_text("{}")
+    assert take_snapshot(tmp_path, (".claude",)) != {".claude": ABSENT}
+
+
+# --- compose validation (Plan 4) ---
+
+import copy as _copy
+import json as _json
+
+COMPOSE_FIXTURE = Path(__file__).parent / "fixtures" / "compose" / "web_resolved.json"
+
+
+@pytest.fixture()
+def compose_repo(tmp_path):
+    repo = (tmp_path / "app").resolve()
+    repo.mkdir()
+    resolved = _json.loads(COMPOSE_FIXTURE.read_text().replace("{repo}", str(repo)))
+    return repo, resolved
+
+
+def test_typical_web_compose_accepted(compose_repo):
+    from aba.verify import check_compose_config
+
+    repo, resolved = compose_repo
+    assert check_compose_config(resolved, repo) == []
+
+
+def _web(resolved):
+    return resolved["services"]["web"]
+
+
+def _escape_link(repo, resolved):
+    (repo / "escape").symlink_to(repo.parent)
+    _web(resolved)["volumes"] = [{"type": "bind", "source": str(repo / "escape"), "target": "/x"}]
+
+
+REFUSALS = {
+    "privileged": lambda repo, r: _web(r).update(privileged=True),
+    "cap_add": lambda repo, r: _web(r).update(cap_add=["SYS_ADMIN"]),
+    "network_mode_host": lambda repo, r: _web(r).update(network_mode="host"),
+    "pid_host": lambda repo, r: _web(r).update(pid="host"),
+    "ipc_host": lambda repo, r: _web(r).update(ipc="host"),
+    "docker_socket": lambda repo, r: _web(r).update(volumes=[{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}]),
+    "bind_outside": lambda repo, r: _web(r).update(volumes=[{"type": "bind", "source": "/Users", "target": "/host"}]),
+    "bind_symlink_escape": _escape_link,
+    "context_outside": lambda repo, r: _web(r)["build"].update(context=str(repo.parent)),
+    "context_url": lambda repo, r: _web(r)["build"].update(context="https://github.com/x/y.git"),
+    "build_ssh": lambda repo, r: _web(r)["build"].update(ssh=["default"]),
+    "build_secrets": lambda repo, r: _web(r)["build"].update(secrets=["token"]),
+    "build_network_host": lambda repo, r: _web(r)["build"].update(network="host"),
+    "env_file_outside": lambda repo, r: _web(r).update(env_file=[{"path": str(Path.home() / ".aws" / "credentials")}]),
+    "volume_driver_opts": lambda repo, r: (r.update(volumes={"data": {"name": "d", "driver_opts": {"type": "none", "o": "bind", "device": "/"}}}),
+                                           _web(r).update(volumes=[{"type": "volume", "source": "data", "target": "/d"}])),
+    "external_network": lambda repo, r: r["networks"].update(outside={"name": "bridge", "external": True}),
+    "top_level_secrets": lambda repo, r: r.update(secrets={"s": {"file": "/etc/passwd"}}),
+    "container_name": lambda repo, r: _web(r).update(container_name="aba-x-workbench"),
+    "security_opt": lambda repo, r: _web(r).update(security_opt=["seccomp:unconfined"]),
+    "devices": lambda repo, r: _web(r).update(devices=["/dev/sda"]),
+    "writable_repo_bind": lambda repo, r: _web(r).update(volumes=[{"type": "bind", "source": str(repo), "target": "/app"}]),
+    "writable_git_bind": lambda repo, r: _web(r).update(volumes=[{"type": "bind", "source": str(repo / ".git"), "target": "/x", "read_only": False}]),
+    "foreign_volume_name": lambda repo, r: (r.update(volumes={"data": {"name": "aba-other-postgres-data"}}),
+                                            _web(r).update(volumes=[{"type": "volume", "source": "data", "target": "/d"}])),
+    "foreign_network_name": lambda repo, r: r["networks"]["default"].update(name="aba-other-net"),
+}
+
+
+@pytest.mark.parametrize("mutate", REFUSALS.values(), ids=REFUSALS.keys())
+def test_compose_refusals(compose_repo, mutate):
+    from aba.verify import check_compose_config
+
+    repo, resolved = compose_repo
+    mutate(repo, resolved)
+    assert check_compose_config(resolved, repo) != []
+
+
+def test_unknown_key_refused(compose_repo):
+    from aba.verify import check_compose_config
+
+    repo, resolved = compose_repo
+    _web(resolved)["brand_new_option"] = True
+    assert check_compose_config(resolved, repo) == ["services.web.brand_new_option is not allowed"]
+
+
+def test_bind_and_env_file_inside_repo_accepted(compose_repo):
+    from aba.verify import check_compose_config
+
+    repo, resolved = compose_repo
+    resolved["volumes"] = {"cache": {"name": "hello_web_cache"}}
+    _web(resolved)["volumes"] = [
+        {"type": "bind", "source": str(repo / "config"), "target": "/config", "read_only": True, "bind": {}},
+        {"type": "volume", "source": "cache", "target": "/cache", "volume": {}},
+    ]
+    _web(resolved)["env_file"] = [{"path": str(repo / "app.env"), "required": True}]
+    assert check_compose_config(resolved, repo) == []
+
+
+def test_compose_rules_name_the_package():
+    from aba.plan import load_plan
+    from aba.verify import describe_compose_rules
+    from tests.helpers import VALID_PLAN_FIXTURE
+
+    rules = describe_compose_rules(load_plan(VALID_PLAN_FIXTURE))
+    assert "`web` service" in rules and "http://web:3000" in rules
+
+
+# --- output scan (Plan 4) ---
+
+from aba.runtime import CommandResult as _CommandResult  # noqa: E402
+
+GITLEAKS_WITH_SECRET = _json.dumps([{
+    "RuleID": "aws-access-token", "Description": "AWS key", "StartLine": 3, "File": "/tmp/aba-scan/src/config.py",
+    "Secret": "hunter2-xyz", "Match": "key = hunter2-xyz",
+}])
+SEMGREP_MIXED = _json.dumps({"results": [
+    {"check_id": "opt.semgrep.rules.python.shell-true", "path": "/tmp/aba-scan/src/tool.py", "start": {"line": 9},
+     "extra": {"severity": "ERROR", "message": "shell=True"}},
+    {"check_id": "opt.semgrep.rules.python.md5", "path": "/tmp/aba-scan/src/hash.py", "start": {"line": 2},
+     "extra": {"severity": "WARNING", "message": "weak hash"}},
+], "errors": []})
+
+
+def scan_workbench(gitleaks="[]", semgrep='{"results": []}', allow_output=""):
+    from tests.fakes import FakeWorkbench
+
+    ok = _CommandResult(0, "", False)
+    return FakeWorkbench(scripted=[(ok, None), (ok, gitleaks), (ok, semgrep), (_CommandResult(0, allow_output, False), None)])
+
+
+def test_gitleaks_findings_never_include_secret():
+    from aba.verify import parse_gitleaks_report
+
+    findings = parse_gitleaks_report(GITLEAKS_WITH_SECRET)
+    assert findings == ["src/config.py:3 aws-access-token: AWS key"]
+    assert "hunter2" not in "".join(findings)
+
+
+def test_semgrep_error_fails_warning_is_note():
+    from aba.verify import run_output_scan
+
+    result = run_output_scan(scan_workbench(semgrep=SEMGREP_MIXED))
+    assert not result.gate.passed
+    assert result.gate.details == "src/tool.py:9 python.shell-true: shell=True"
+    assert result.notes == ("src/hash.py:2 python.md5: weak hash",)
+
+
+def test_clean_scan_passes():
+    from aba.verify import run_output_scan
+
+    result = run_output_scan(scan_workbench())
+    assert result.gate.passed and result.notes == ()
+
+
+def test_scan_commands_ignore_suppressions():
+    from aba.verify import run_output_scan
+
+    workbench = scan_workbench()
+    run_output_scan(workbench)
+    copy, gitleaks, semgrep, _ = workbench.commands
+    assert "clone" in copy and "rm -rf .git" in copy
+    for name in (".semgrepignore", ".gitleaksignore", ".gitleaks.toml", ".gitignore"):
+        assert f"-name {name}" in copy  # deleted at any depth
+    assert copy.endswith(": > .semgrepignore")  # turns off Semgrep's default ignore list
+    assert "--redact" in gitleaks and "/tmp/aba-scan" in gitleaks
+    assert "--disable-nosem" in semgrep and "--metrics off" in semgrep
+    assert workbench.events[-1] == "quiesce"
+
+
+def test_gitleaks_allow_comment_is_a_finding():
+    from aba.verify import run_output_scan
+
+    result = run_output_scan(scan_workbench(allow_output="/tmp/aba-scan/src/keys.py\n"))
+    assert "src/keys.py: a `gitleaks:allow` comment" in result.gate.details
+
+
+def test_missing_report_raises_final_check_error():
+    from aba.verify import FinalCheckError, run_output_scan
+
+    with pytest.raises(FinalCheckError, match="semgrep.json"):
+        run_output_scan(scan_workbench(semgrep=None))
+
+
+# --- final check (Plan 4) ---
+
+from aba.runtime import DockerResult as _DockerResult  # noqa: E402
+from tests.fakes import FakeDocker, FakeWorkbench, junit, passing  # noqa: E402
+
+_OK = _CommandResult(0, "ok", False)
+_UNIT = passing(junit(("unit", "passed")))
+_BOTH = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed")))
+
+
+def final_script(checkout=_OK, unit=_UNIT, acceptance=_BOTH, smoke=(_OK,), packaged=(_BOTH,), semgrep='{"results": []}'):
+    return [(_OK, None), (checkout, None), unit, acceptance, *[(result, None) for result in smoke],
+            *packaged, (_OK, None), (_OK, "[]"), (_OK, semgrep), (_OK, None)]
+
+
+def final_harness(tmp_path, script, app_kind="web", resolved_change=None, compose_file=True):
+    from aba.plan import load_plan
+    from aba.runtime import ComposeStack
+    from tests.helpers import copy_valid_plan_repo, edit_plan
+
+    repo = copy_valid_plan_repo(tmp_path / "repo").resolve()
+    if app_kind == "cli":
+        edit_plan(repo, lambda d: (d.pop("package"), d.update(app_kind="cli")))
+    if compose_file:
+        (repo / "docker-compose.yml").write_text("services: {}\n")
+    resolved = _json.loads(COMPOSE_FIXTURE.read_text().replace("{repo}", str(repo)))
+    resolved["services"]["web"]["ports"][0].update(target=3000, published="8080")
+    if resolved_change:
+        resolved_change(resolved)
+    compose = f"compose -f {repo / 'docker-compose.yml'}"
+    docker = FakeDocker(responses={
+        "compose version": [_DockerResult(0, "5.1.1\n", "", False)],
+        f"{compose} -p aba-final config": [_DockerResult(0, _json.dumps(resolved), "", False)],
+        "inspect -f {{json .NetworkSettings.Networks}}": [_DockerResult(0, '{"aba-final_default": {}}', "", False)],
+    })
+    original_run = docker.run
+
+    def run(arguments, timeout_seconds, stdin=None):
+        if arguments[-3:-1] == ["ps", "-q"]:
+            docker.calls.append(list(arguments))
+            return _DockerResult(0, "container1\n", "", False)
+        return original_run(arguments, timeout_seconds, stdin)
+
+    docker.run = run
+    stack = ComposeStack(docker, repo, "aba-final", tmp_path / "control" / "override.yml")
+    workbench = FakeWorkbench(scripted=list(script))
+    return workbench, docker, load_plan(repo), stack
+
+
+def verbs(docker):
+    return [" ".join(call[call.index("-p") + 2:] if "-p" in call else call[:2]) for call in docker.calls]
+
+
+def test_sections_run_in_order_in_fresh_checkout(tmp_path):
+    from aba.verify import run_final_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, final_script())
+    result = run_final_check(workbench, plan, stack)
+    assert result.passed, result.sections
+    assert [name for name, _ in result.sections] == [
+        "fresh checkout", "unit tests", "acceptance tests", "smoke test", "packaged run", "output scan"]
+    assert "clone -q --no-hardlinks /workspace /tmp/aba-final" in workbench.commands[0]
+    assert all(command.startswith("cd /tmp/aba-final") for command in workbench.commands[1:4])
+    assert result.workbench_scenarios == {"S1": "passed", "S2": "passed"}
+    assert result.packaged_scenarios == {"S1": "passed", "S2": "passed"}
+
+
+def test_install_failure_stops_early(tmp_path):
+    from aba.verify import run_final_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [(_OK, None), (_CommandResult(1, "npm ERR!", False), None)])
+    result = run_final_check(workbench, plan, stack)
+    assert not result.passed
+    assert [name for name, _ in result.sections] == ["fresh checkout"]
+    assert "npm ERR!" in result.sections[0][1].details
+    assert docker.calls == []
+
+
+def test_failures_from_all_sections_reported_together(tmp_path):
+    from aba.verify import run_final_check
+
+    script = final_script(unit=passing(junit(("unit", "failed"))), smoke=(_CommandResult(1, "start exited within 15s", False),),
+                          semgrep=SEMGREP_MIXED)
+    workbench, docker, plan, stack = final_harness(tmp_path, script)
+    result = run_final_check(workbench, plan, stack)
+    failed = [name for name, gate in result.sections if not gate.passed]
+    assert failed == ["unit tests", "smoke test", "output scan"]
+    assert result.notes == ("src/hash.py:2 python.md5: weak hash",)
+
+
+def test_acceptance_covers_every_scenario(tmp_path):
+    from aba.verify import run_final_check
+
+    only_s1 = passing(junit(("[S1] adds", "passed")))
+    workbench, docker, plan, stack = final_harness(tmp_path, final_script(acceptance=only_s1))
+    result = run_final_check(workbench, plan, stack)
+    acceptance = dict(result.sections)["acceptance tests"]
+    assert not acceptance.passed and "no test for scenario S2" in acceptance.details
+    assert result.workbench_scenarios == {"S1": "passed", "S2": "missing"}
+
+
+def test_smoke_script_uses_the_plans_commands_verbatim(tmp_path):
+    from aba.verify import run_final_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, final_script())
+    run_final_check(workbench, plan, stack)
+    smoke = workbench.commands[4]
+    assert f"( {plan.run.start} ) > /tmp/aba-smoke.log" in smoke and f"( {plan.run.stop} ) ||" in smoke
+    assert "sleep 15" in smoke and "{" + "start}" not in smoke
+
+
+def test_cli_smoke_requires_exit_zero(tmp_path):
+    from aba.verify import run_final_check
+
+    script = final_script(smoke=(_CommandResult(2, "usage: app", False),), packaged=())
+    # The failed start ends the CLI smoke test, so no stop command runs.
+    workbench, docker, plan, stack = final_harness(tmp_path, script, app_kind="cli")
+    result = run_final_check(workbench, plan, stack)
+    smoke = dict(result.sections)["smoke test"]
+    assert not smoke.passed and "`start` did not exit 0" in smoke.summary
+
+
+def test_packaged_run_sets_app_url(tmp_path):
+    from aba.verify import run_final_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, final_script())
+    result = run_final_check(workbench, plan, stack)
+    packaged_environment = workbench.environments[5]
+    assert packaged_environment["ABA_APP_URL"] == "http://web:3000"
+    assert result.app_url == "http://localhost:8080"
+    assert ["network", "connect", "aba-final_default", workbench.name] in docker.calls
+
+
+def test_packaged_run_always_tears_down(tmp_path):
+    from aba.verify import run_final_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, final_script(packaged=()))
+    docker.responses[f"compose -f {plan and stack.compose_file} -f"] = [_DockerResult(1, "", "port is already allocated", False)]
+    result = run_final_check(workbench, plan, stack)
+    packaged = dict(result.sections)["packaged run"]
+    assert not packaged.passed and "port is already allocated" in packaged.details
+    up_index = next(i for i, call in enumerate(docker.calls) if "up" in call)
+    assert any("down" in call for call in docker.calls[up_index:])
+
+
+def test_packaged_run_tears_down_when_a_step_raises(tmp_path):
+    from aba.runtime import DockerUnavailable
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [])
+    original = docker.run
+
+    def failing_connect(arguments, timeout_seconds, stdin=None):
+        if arguments[:2] == ["network", "connect"]:
+            raise DockerUnavailable("Cannot connect to the Docker daemon")
+        return original(arguments, timeout_seconds, stdin)
+
+    docker.run = failing_connect
+    with pytest.raises(DockerUnavailable):
+        run_packaged_check(workbench, plan, stack)
+    assert any(call[-3:] == ["down", "-v", "--remove-orphans"] for call in docker.calls[-6:])
+
+
+def test_leftover_final_stack_removed_first(tmp_path):
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [(_BOTH)])
+    run_packaged_check(workbench, plan, stack)
+    compose_calls = [call for call in docker.calls if call[0] == "compose" and call[1] != "version"]
+    assert compose_calls[0][-3:] == ["down", "-v", "--remove-orphans"]
+
+
+def test_compose_findings_skip_up(tmp_path):
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(
+        tmp_path, [], resolved_change=lambda r: r["services"]["web"].update(privileged=True))
+    gate, _ = run_packaged_check(workbench, plan, stack)
+    assert not gate.passed and "services.web.privileged is not allowed" in gate.details
+    assert not any("up" in call for call in docker.calls)
+
+
+def test_missing_compose_file_is_a_finding(tmp_path):
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [], compose_file=False)
+    gate, _ = run_packaged_check(workbench, plan, stack)
+    assert "there is no docker-compose.yml" in gate.details
+
+
+def test_cli_packaged_run_builds_only(tmp_path):
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [], app_kind="cli")
+    gate, app_url = run_packaged_check(workbench, plan, stack)
+    assert gate.passed and app_url is None
+    assert any(call[-1] == "build" for call in docker.calls)
+    assert not any("up" in call for call in docker.calls)
+
+
+def test_unknown_package_service_is_a_finding(tmp_path):
+    from aba.verify import run_packaged_check
+
+    def rename(resolved):
+        resolved["services"]["app"] = resolved["services"].pop("web")
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [], resolved_change=rename)
+    gate, _ = run_packaged_check(workbench, plan, stack)
+    assert "package service `web` is not in docker-compose.yml" in gate.details
+
+
+def test_compose_unavailable_is_final_check_error(tmp_path):
+    from aba.verify import FinalCheckError, run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [])
+    docker.responses["compose version"] = [_DockerResult(1, "", "docker: 'compose' is not a docker command", False)]
+    with pytest.raises(FinalCheckError):
+        run_packaged_check(workbench, plan, stack)

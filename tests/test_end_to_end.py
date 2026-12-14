@@ -32,8 +32,13 @@ def test_word_count_app_is_built(tmp_path):
     print("outcome:", outcome, "state:", state.items)
     assert outcome is RunOutcome.ALL_ITEMS_DONE
     assert state.items["I1"].status is ItemStatus.DONE
+    assert state.items["final"].status is ItemStatus.DONE
     tests = " ".join(p.read_text() for p in (repo / "tests" / "acceptance" / "I1").rglob("*.py"))
     assert "S1" in tests and "S2" in tests
+    report = (repo / "aba" / "REPORT.md").read_text()
+    print(report)
+    assert "| S1 |" in report and "| S2 |" in report
     assert not run_git(repo, "status", "--porcelain")
-    containers = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True).stdout
-    assert "aba-wordcount-" not in containers
+    for listing in (["ps", "-a", "--format", "{{.Names}}"], ["network", "ls", "--format", "{{.Name}}"]):
+        names = subprocess.run(["docker", *listing], capture_output=True, text=True).stdout
+        assert "aba-wordcount-" not in names

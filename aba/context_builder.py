@@ -7,6 +7,7 @@ from string import Template
 from aba.plan import Item, Plan, Scenario
 from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY, Role
 from aba.run_state import MAX_ROUNDS
+from aba.verify import describe_compose_rules
 
 
 # --- aba rules ---
@@ -87,6 +88,7 @@ def build_role_prompt(context: PromptContext, plan: Plan) -> str:
         review_diff_path=context.review_diff_path or NONE_TEXT,
         user_guidance=(context.user_guidance or "").strip() or NONE_TEXT,
         run_commands=_render_run_commands(plan),
+        packaging_rules=describe_compose_rules(plan),
     )
 
 

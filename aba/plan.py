@@ -5,9 +5,9 @@ import json
 import re
 import yaml
 from datetime import datetime
-from pathlib import Path
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
-from typing import Literal
+from pathlib import Path, PurePosixPath
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from typing import Literal, Protocol
 
 
 # --- plan model ---
@@ -17,7 +17,9 @@ from typing import Literal
 # Run `uv run python -m aba.plan` to regenerate `schema/plan.schema.json`.
 
 IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_-]{0,39}$"
-RESERVED_ITEM_IDS = frozenset({"final"})
+# The synthetic item the driver adds after every planned item is done (the final pass).
+FINAL_ITEM_ID = "final"
+RESERVED_ITEM_IDS = frozenset({FINAL_ITEM_ID})
 _IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
 
 
@@ -38,6 +40,14 @@ class Approval(_Frozen):
 class Service(_Frozen):
     name: Literal["postgres", "redis"]
     version: str
+
+
+class Package(_Frozen):
+    """Which `docker-compose.yml` service is the app, and the port it listens on inside the stack.
+    The final pass reaches the packaged app at `http://<service>:<port>` (ABA_APP_URL)."""
+
+    service: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    port: int = Field(ge=1, le=65535)
 
 
 class RunCommands(_Frozen):
@@ -73,6 +83,7 @@ class Plan(_Frozen):
     approved: Approval | None = None
     app_kind: Literal["web", "cli", "api"]
     services: tuple[Service, ...] = ()
+    package: Package | None = None
     run: RunCommands
     items: tuple[Item, ...]
     scenarios: tuple[Scenario, ...]
@@ -81,6 +92,8 @@ class Plan(_Frozen):
     def _consistent(self) -> "Plan":
         if not self.items:
             raise PlanInvalid("plan has no items")
+        if self.app_kind in ("web", "api") and self.package is None:
+            raise PlanInvalid(f"a {self.app_kind} plan needs `package` (the compose service and port of the app)")
         item_ids = [item.id for item in self.items]
         scenario_ids = [scenario.id for scenario in self.scenarios]
         for identifier in item_ids + scenario_ids:
@@ -119,6 +132,18 @@ class Plan(_Frozen):
                 return item
         raise KeyError(f"no item {item_id!r}")
 
+    def scenario(self, scenario_id: str) -> Scenario:
+        for scenario in self.scenarios:
+            if scenario.id == scenario_id:
+                return scenario
+        raise KeyError(f"no scenario {scenario_id!r}")
+
+    def owner_of(self, scenario_id: str) -> str:
+        for item in self.items:
+            if scenario_id in item.acceptance:
+                return item.id
+        raise KeyError(f"no item owns scenario {scenario_id!r}")
+
     def scenarios_for(self, item_id: str) -> tuple[Scenario, ...]:
         owned = set(self.item(item_id).acceptance)
         return tuple(scenario for scenario in self.scenarios if scenario.id in owned)
@@ -139,6 +164,22 @@ class Plan(_Frozen):
             placed.add(ready.id)
             remaining.remove(ready)
         return tuple(ordered)
+
+
+FINAL_ITEM_DESCRIPTION = """\
+Every planned item is done. ABA's final check (a fresh checkout with install and build, the unit
+tests, every acceptance scenario, a start/stop smoke test, the packaged run with docker compose,
+and the output scan) found the problems listed in the findings below. Fix them in the app's code,
+its Dockerfile, or its docker-compose.yml. The acceptance tests are frozen: make the app meet them,
+don't work around them."""
+
+
+def final_item(plan: Plan) -> Item:
+    """The synthetic item for the final pass: it answers for every scenario in the plan."""
+    return Item(
+        id=FINAL_ITEM_ID, title="Final pass", description=FINAL_ITEM_DESCRIPTION,
+        acceptance=tuple(scenario.id for scenario in plan.scenarios),
+    )
 
 
 def _require_unique(values: list[str], kind: str) -> None:
@@ -163,6 +204,10 @@ PLAN_FILE = Path("aba/plan.yaml")
 # The app's workbench setup, written during planning and approved with the plan (see runtime.py).
 WORKBENCH_DOCKERFILE = Path("aba/workbench.Dockerfile")
 HASHED_DOCUMENT_DIRECTORIES: tuple[Path, ...] = (Path("docs/architecture"), Path("docs/product"))
+# Everything the approval covers, as repo-relative paths (files and directories).
+PLAN_PATHS: tuple[str, ...] = (
+    PLAN_FILE.as_posix(), WORKBENCH_DOCKERFILE.as_posix(), *(d.as_posix() for d in HASHED_DOCUMENT_DIRECTORIES),
+)
 
 
 class PlanNotApproved(RuntimeError):
@@ -196,13 +241,42 @@ def read_plan_document(repo_root: Path) -> dict:
     path = repo_root / PLAN_FILE
     if not path.is_file():
         raise PlanInvalid(f"no plan at {path}")
+    return _parse_plan_text(path.read_text(encoding="utf-8"))
+
+
+def _parse_plan_text(text: str) -> dict:
     try:
-        document = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
+        document = yaml.load(text, Loader=_StrictLoader)
     except yaml.YAMLError as error:
         raise PlanInvalid(f"plan is not valid YAML: {error}") from error
     if not isinstance(document, dict):
         raise PlanInvalid("plan must be a YAML mapping")
     return document
+
+
+class PlanFiles(Protocol):
+    """Where the plan's files are read from: the working tree, or a commit (`aba.repository`)."""
+
+    def read(self, relative_path: str) -> bytes | None:
+        """The file's bytes, or None if it doesn't exist."""
+
+    def list_under(self, directory: str) -> list[str]:
+        """Repo-relative paths of every file under `directory` (none if it doesn't exist)."""
+
+
+class WorkingTreeFiles:
+    def __init__(self, repo_root: Path):
+        self._repo_root = repo_root
+
+    def read(self, relative_path: str) -> bytes | None:
+        path = self._repo_root / relative_path
+        return path.read_bytes() if path.is_file() else None
+
+    def list_under(self, directory: str) -> list[str]:
+        root = self._repo_root / directory
+        if not root.is_dir():
+            return []
+        return [path.relative_to(self._repo_root).as_posix() for path in root.rglob("*") if path.is_file()]
 
 
 def load_plan(repo_root: Path) -> Plan:
@@ -213,24 +287,26 @@ def load_plan(repo_root: Path) -> Plan:
         raise PlanInvalid(str(error)) from error
 
 
-def compute_plan_hash(repo_root: Path) -> str:
+def compute_plan_hash(repo_root: Path, files: PlanFiles | None = None) -> str:
     """Hash of the plan (without its approval block), the app's workbench Dockerfile, and every
-    planning document: approval covers all of them."""
-    document = read_plan_document(repo_root)
+    planning document: approval covers all of them. `files` defaults to the working tree."""
+    files = files or WorkingTreeFiles(repo_root)
+    plan_bytes = files.read(PLAN_FILE.as_posix())
+    if plan_bytes is None:
+        raise PlanInvalid(f"no plan at {repo_root / PLAN_FILE}")
+    document = _parse_plan_text(plan_bytes.decode("utf-8"))
     document.pop("approved", None)
     digest = hashlib.sha256()
     digest.update(json.dumps(document, sort_keys=True, separators=(",", ":"), default=str).encode())
-    workbench_dockerfile = repo_root / WORKBENCH_DOCKERFILE
-    if workbench_dockerfile.is_file():
+    workbench_dockerfile = files.read(WORKBENCH_DOCKERFILE.as_posix())
+    if workbench_dockerfile is not None:
         digest.update(b"\0" + WORKBENCH_DOCKERFILE.as_posix().encode() + b"\0")
-        digest.update(workbench_dockerfile.read_bytes())
+        digest.update(workbench_dockerfile)
     for directory in HASHED_DOCUMENT_DIRECTORIES:
-        root = repo_root / directory
-        if not root.is_dir():
-            continue
-        for path in sorted(p for p in root.rglob("*") if p.is_file()):
-            digest.update(b"\0" + path.relative_to(repo_root).as_posix().encode() + b"\0")
-            digest.update(path.read_bytes())
+        # Path order (by component), as the hash has always used.
+        for relative_path in sorted(files.list_under(directory.as_posix()), key=PurePosixPath):
+            digest.update(b"\0" + relative_path.encode() + b"\0")
+            digest.update(files.read(relative_path) or b"")
     return f"sha256:{digest.hexdigest()}"
 
 
@@ -244,6 +320,68 @@ def require_approved_plan(repo_root: Path) -> Plan:
             f"plan changed since it was approved by {plan.approved.by} at {plan.approved.at}; re-approve it"
         )
     return plan
+
+
+def stamp_approval(repo_root: Path, by: str, at: datetime) -> Approval:
+    """Record the user's approval of the plan's current content in `aba/plan.yaml`.
+
+    Only the top-level `approved:` block is replaced (or appended), so the user's comments and
+    formatting elsewhere survive byte for byte.
+    """
+    path = repo_root / PLAN_FILE
+    text = path.read_text(encoding="utf-8")
+    load_plan(repo_root)  # refuse to stamp an invalid plan
+    approval = Approval(by=by, at=at, plan_hash=compute_plan_hash(repo_root))
+    block = (
+        "approved:\n"
+        f"  by: {json.dumps(approval.by)}\n"
+        f"  at: {json.dumps(approval.at.isoformat())}\n"
+        f"  plan_hash: {json.dumps(approval.plan_hash)}\n"
+    )
+    lines = text.splitlines(keepends=True)
+    span = _top_level_key_span(text, "approved")
+    if span is None:
+        separator = "" if not lines or lines[-1].endswith("\n") else "\n"
+        new_text = text + separator + block
+    else:
+        first, last = span
+        new_text = "".join(lines[:first]) + block + "".join(lines[last:])
+    path.write_text(new_text, encoding="utf-8")
+    stamped = require_approved_plan(repo_root).approved
+    if stamped != approval:
+        raise PlanInvalid("the approval block did not read back as written")
+    return approval
+
+
+def _top_level_key_span(text: str, key: str) -> tuple[int, int] | None:
+    """Line range [first, last) of a top-level key and its value, or None if absent."""
+    root = yaml.compose(text, Loader=_StrictLoader)
+    if not isinstance(root, yaml.MappingNode):
+        raise PlanInvalid("plan must be a YAML mapping")
+    for index, (key_node, value_node) in enumerate(root.value):
+        if key_node.value != key:
+            continue
+        first = key_node.start_mark.line
+        # Through the last line holding part of the value; comments after it stay.
+        last = max(first + 1, *(_end_line(node) for node in _descendants(value_node)))
+        return first, last
+    return None
+
+
+def _descendants(node: yaml.Node) -> list[yaml.Node]:
+    if isinstance(node, yaml.MappingNode):
+        return [node] + [d for pair in node.value for child in pair for d in _descendants(child)]
+    if isinstance(node, yaml.SequenceNode):
+        return [node] + [d for child in node.value for d in _descendants(child)]
+    return [node]
+
+
+def _end_line(node: yaml.Node) -> int:
+    """Exclusive end line. Block collections end at the next token, so only scalars and flow
+    collections (which end on their last character) are measured."""
+    if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)) and not node.flow_style:
+        return 0
+    return node.end_mark.line + (1 if node.end_mark.column > 0 else 0)
 
 
 if __name__ == "__main__":

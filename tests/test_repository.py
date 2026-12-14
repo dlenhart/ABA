@@ -178,3 +178,54 @@ def test_repo_path_with_spaces_and_parentheses(tmp_path, hooks):
     (repo / "x.txt").write_text("x")
     git.commit_all("works")
     assert not git.is_dirty()
+
+
+# --- approval history (Plan 4) ---
+
+
+@pytest.fixture()
+def plan_repo(tmp_path, hooks):
+    from tests.helpers import approve_plan, copy_valid_plan_repo, run_git
+
+    repo = copy_valid_plan_repo(tmp_path / "plan-repo").resolve()
+    approve_plan(repo)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "approved")
+    # Opened after each test's edits, as `aba approve` opens the repo after the user's.
+    return repo, lambda: hardened(repo, hooks)
+
+
+def test_last_approved_commit_found_after_later_edits(plan_repo):
+    from aba.plan import load_plan
+    from aba.repository import find_last_approved_commit
+    from tests.helpers import run_git
+
+    repo, open_git = plan_repo
+    approved_commit = open_git().head()
+    approved_hash = load_plan(repo).approved.plan_hash
+    spec = repo / "docs" / "product" / "spec.md"
+    spec.write_text(spec.read_text() + "\nMore.\n")
+    run_git(repo, "commit", "-q", "-am", "edit spec")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.js").write_text("x")
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "unrelated")
+    assert find_last_approved_commit(open_git(), repo, approved_hash) == approved_commit
+
+
+def test_no_approved_commit_returns_none(plan_repo):
+    from aba.repository import find_last_approved_commit
+
+    repo, open_git = plan_repo
+    assert find_last_approved_commit(open_git(), repo, "sha256:" + "0" * 64) is None
+
+
+def test_diff_shows_untracked_plan_file(plan_repo):
+    repo, open_git = plan_repo
+    commit = open_git().head()
+    (repo / "docs" / "product" / "flows.md").write_text("A new flow\n")
+    spec = repo / "docs" / "product" / "spec.md"
+    spec.write_text(spec.read_text() + "\nChanged line\n")
+    diff = open_git().diff_against(commit, ("aba/plan.yaml", "docs/product"))
+    assert "+Changed line" in diff
+    assert "+A new flow" in diff and "flows.md" in diff

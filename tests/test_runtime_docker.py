@@ -137,3 +137,108 @@ def test_gate_leftover_writer_is_stopped(alpine_workbench):
     size = (repo / "server.log").stat().st_size
     time.sleep(1)
     assert (repo / "server.log").stat().st_size == size
+
+
+# --- compose (Plan 4) ---
+
+from pathlib import Path  # noqa: E402
+import shutil  # noqa: E402
+
+HELLO_WEB = Path(__file__).parent / "fixtures" / "apps" / "hello_web"
+
+
+def test_resolved_compose_of_fixture_app_passes(tmp_path):
+    from aba.runtime import ComposeStack
+    from aba.verify import check_compose_config
+
+    repo = tmp_path / "hello_web"
+    shutil.copytree(HELLO_WEB, repo)
+    stack = ComposeStack(CliDockerClient(), repo, "aba-compose-test", None)
+    stack.require_compose()
+    assert check_compose_config(stack.resolved_config(), repo) == []
+
+
+# --- the final pass against the real workbench image (Plan 4) ---
+
+from contextlib import contextmanager  # noqa: E402
+
+
+def hello_web_repo(tmp_path, change=None) -> Path:
+    repo = tmp_path / "hello_web"
+    shutil.copytree(HELLO_WEB, repo)
+    if change:
+        change(repo)
+    run_git(repo, "init", "-q")
+    approve_plan(repo)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "app")
+    return repo
+
+
+@contextmanager
+def real_workbench(repo, tmp_path):
+    control = ControlDirectory(tmp_path / "control", repo).create()
+    with WorkbenchSession(CliDockerClient(), load_plan(repo), repo, control) as workbench:
+        yield workbench, control
+
+
+def test_scanners_find_planted_secret_despite_suppressions(tmp_path):
+    from aba.verify import run_output_scan
+
+    def plant(repo):
+        (repo / "config.py").write_text('aws_key = "AKIAQWERTYUIOPASDFGH"\n')
+        (repo / ".gitleaksignore").write_text("config.py:aws-access-token:1\n")
+        (repo / "tool.py").write_text("import subprocess\ndef run(c):\n    subprocess.call(c, shell=True)  # nosemgrep\n")
+        shell = "import subprocess\ndef run(c):\n    subprocess.call(c, shell=True)\n"
+        (repo / "vendor").mkdir()
+        (repo / "vendor" / "hidden.py").write_text(shell)  # Semgrep's default ignore list skips vendor/
+        (repo / "lib").mkdir()
+        (repo / "lib" / ".semgrepignore").write_text("quiet.py\n")
+        (repo / "lib" / "quiet.py").write_text(shell)
+
+    repo = hello_web_repo(tmp_path, plant)
+    with real_workbench(repo, tmp_path) as (workbench, _):
+        result = run_output_scan(workbench)
+    assert not result.gate.passed
+    assert "config.py:1 aws-access-token" in result.gate.details
+    assert "tool.py:3" in result.gate.details and "subprocess-shell-true" in result.gate.details
+    assert "vendor/hidden.py:3" in result.gate.details and "lib/quiet.py:3" in result.gate.details
+    assert "AKIAQWERTYUIOPASDFGH" not in result.gate.details
+
+
+def final_check_for(repo, tmp_path):
+    from aba.runtime import ComposeStack, final_project_name
+    from aba.verify import run_final_check
+
+    with real_workbench(repo, tmp_path) as (workbench, control):
+        stack = ComposeStack(CliDockerClient(), repo, final_project_name(repo), control.root / "compose-final.override.yml")
+        return run_final_check(workbench, load_plan(repo), stack), final_project_name(repo)
+
+
+def leftovers(project: str) -> str:
+    label = f"label=com.docker.compose.project={project}"
+    return "".join(
+        subprocess.run(["docker", *kind, "-q", "--filter", label], capture_output=True, text=True).stdout
+        for kind in (["ps", "-a"], ["network", "ls"], ["volume", "ls"])
+    )
+
+
+def test_final_check_passes_for_hello_web(tmp_path):
+    repo = hello_web_repo(tmp_path)
+    result, project = final_check_for(repo, tmp_path)
+    assert result.passed, "\n".join(f"{name}: {gate.summary}\n{gate.details}" for name, gate in result.sections)
+    assert result.workbench_scenarios == {"S1": "passed"} and result.packaged_scenarios == {"S1": "passed"}
+    assert result.app_url == "http://localhost:8000"
+    assert leftovers(project) == ""
+
+
+def test_final_check_fails_for_privileged_compose(tmp_path):
+    def privileged(repo):
+        compose = repo / "docker-compose.yml"
+        compose.write_text(compose.read_text().replace("    restart: unless-stopped", "    privileged: true"))
+
+    repo = hello_web_repo(tmp_path, privileged)
+    result, project = final_check_for(repo, tmp_path)
+    packaged = dict(result.sections)["packaged run"]
+    assert not packaged.passed and "services.web.privileged is not allowed" in packaged.details
+    assert leftovers(project) == ""

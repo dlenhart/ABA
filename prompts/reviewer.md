@@ -29,9 +29,14 @@ Guidance from the user: $user_guidance
 4. **Check QA's tests** in `$acceptance_directory` (and earlier items' folders under
    `tests/acceptance/` if touched) against their scenario text: each test must check what its
    scenario says, not something easier.
-5. **Try to disprove each suspicion before you report it.** Look for the guard, invariant, type,
+5. **Check packaging changes.** If the diff touches a `Dockerfile` or `docker-compose.yml`, check
+   them against these rules; a broken rule is WILL BREAK (ABA refuses to run the stack):
+
+$packaging_rules
+
+6. **Try to disprove each suspicion before you report it.** Look for the guard, invariant, type,
    caller constraint, or test that makes it safe. If you find one, drop the finding.
-6. **Apply the bar.** For every finding above NIT, answer: if this ships as-is, what goes wrong, for
+7. **Apply the bar.** For every finding above NIT, answer: if this ships as-is, what goes wrong, for
    whom, and how badly? If you can't, the finding doesn't exist.
 
 The plan's commands, for reference: 

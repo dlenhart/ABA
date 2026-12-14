@@ -14,6 +14,8 @@ from aba.runtime import CommandResult
 from aba.verify import IntegrityViolation, UntrustedRepository
 from tests.fakes import (
     FakeClaudeRunner,
+    FakeFinalCheck,
+    final_result,
     FakeWorkbench,
     junit,
     passing,
@@ -56,13 +58,26 @@ def setup(tmp_path):
     user_claude_md.write_text("# Global rules\nEarly returns.")
     control = ControlDirectory(tmp_path / "control", repo)
 
-    def make(script, scripted_workbench, secrets=()):
+    def make(script, scripted_workbench, secrets=(), final_results=()):
         runner = FakeClaudeRunner(list(script))
         workbench = FakeWorkbench(scripted=list(scripted_workbench))
-        driver = Driver(repo, control, runner, workbench, CLOCK, user_claude_md, secrets=secrets)
+        final_check = FakeFinalCheck(list(final_results))
+        driver = BoundDriver(Driver(repo, control, runner, CLOCK, user_claude_md, secrets=secrets,
+                                    final_check=final_check), workbench)
+        driver.final_check = final_check
         return driver, runner, workbench
 
     return repo, control, make
+
+
+class BoundDriver:
+    """A driver paired with its fake workbench, so each test can just call `run()`."""
+
+    def __init__(self, driver, workbench):
+        self.driver, self.workbench = driver, workbench
+
+    def run(self):
+        return self.driver.run(self.workbench)
 
 
 def subjects(repo):
@@ -80,12 +95,13 @@ def test_happy_path_two_items(setup):
         [UNIT_OK, ACCEPT_I1, UNIT_OK, ACCEPT_BOTH],
     )
     assert driver.run() is RunOutcome.ALL_ITEMS_DONE
-    assert statuses(repo) == {"I1": ItemStatus.DONE, "I2": ItemStatus.DONE}
+    assert statuses(repo) == {"I1": ItemStatus.DONE, "I2": ItemStatus.DONE, "final": ItemStatus.DONE}
     assert subjects(repo)[1:5] == [
         "aba: start run 20261214-100000", "aba: begin I1 r1 coder", "aba: I1 r1 coder -> coder_ready",
         "aba: begin I1 r1 reviewer",
     ]
-    assert subjects(repo)[-1] == "aba: I2 r1 qa -> qa_passed"
+    assert subjects(repo)[-3:] == [
+        "aba: I2 r1 qa -> qa_passed", "aba: begin final r0 final-check", "aba: final r0 final-check -> final_check_passed"]
     calls = (repo / "aba/runs/20261214-100000/calls.jsonl").read_text().splitlines()
     assert len(calls) == 6
     assert not run_git(repo, "status", "--porcelain")
@@ -296,7 +312,7 @@ def test_gate_run_rewriting_protected_file_is_step_failure(setup):
             return super().execute(command, environment, timeout_seconds)
 
     driver, _, _ = make([coder(), reply("STATUS: NEEDS_HUMAN x")], [])
-    driver._workbench = TamperingWorkbench(scripted=[UNIT_OK])
+    driver.workbench = TamperingWorkbench(scripted=[UNIT_OK])
     driver.run()
     assert (repo / "CLAUDE.md").read_text() == "# project rules\n"
     assert "the test run changed protected paths: CLAUDE.md" in (repo / "aba/rounds/I1/1-coder-failed-1.md").read_text()
@@ -315,7 +331,7 @@ def test_gate_run_cannot_rewrite_plan_and_approval(setup):
             return super().execute(command, environment, timeout_seconds)
 
     driver, _, _ = make([coder(), reply("STATUS: NEEDS_HUMAN x")], [])
-    driver._workbench = ForgingWorkbench(scripted=[UNIT_OK])
+    driver.workbench = ForgingWorkbench(scripted=[UNIT_OK])
     driver.run()
     assert "forged" not in (repo / "aba/plan.yaml").read_text()
     assert "forged" not in run_git(repo, "show", "HEAD:aba/plan.yaml")
@@ -330,7 +346,7 @@ def test_files_written_by_gate_are_not_committed(setup):
             return super().execute(command, environment, timeout_seconds)
 
     driver, _, _ = make([coder(), reply("STATUS: NEEDS_HUMAN x")], [])
-    driver._workbench = LitteringWorkbench(scripted=[passing(junit(("unit", "failed")))])
+    driver.workbench = LitteringWorkbench(scripted=[passing(junit(("unit", "failed")))])
     driver.run()
     assert not (repo / "src" / "planted.js").exists()
     assert "src/planted.js" in (repo / "aba/rounds/I1/1-coder.md").read_text()
@@ -398,9 +414,9 @@ def test_unapproved_plan_refuses(tmp_path):
     repo = copy_valid_plan_repo(tmp_path / "repo")
     run_git(repo, "add", "-A")
     run_git(repo, "commit", "-q", "-m", "unapproved plan")
-    driver = Driver(repo, ControlDirectory(tmp_path / "c", repo), FakeClaudeRunner([]), FakeWorkbench(), CLOCK, tmp_path / "none")
+    driver = Driver(repo, ControlDirectory(tmp_path / "c", repo), FakeClaudeRunner([]), CLOCK, tmp_path / "none")
     with pytest.raises(PlanNotApproved):
-        driver.run()
+        driver.run(FakeWorkbench())
 
 
 def test_dangerous_git_config_refuses(setup, tmp_path):
@@ -449,14 +465,17 @@ def test_quiesce_failure_is_step_failure(setup):
 # --- composition root ---
 
 
-def test_unapproved_plan_fails_before_docker(tmp_path):
-    from aba.orchestrator import run_plan
+def test_unapproved_plan_fails_before_docker(tmp_path, monkeypatch):
+    import aba.orchestrator as orchestrator
     from tests.fakes import FakeDocker
 
     repo = copy_valid_plan_repo(tmp_path / "repo")
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "unapproved plan")
+    monkeypatch.setattr(orchestrator, "default_control_root", lambda repo_root: tmp_path / "control-root")
     docker = FakeDocker()
     with pytest.raises(PlanNotApproved):
-        run_plan(repo, docker=docker, runner=FakeClaudeRunner([]))
+        orchestrator.run_plan(repo, docker=docker, runner=FakeClaudeRunner([]))
     assert docker.calls == []
 
 
@@ -538,3 +557,302 @@ def test_run_plan_takes_lock_before_docker(setup, tmp_path, monkeypatch):
         with pytest.raises(RunAlreadyActive):
             orchestrator.run_plan(repo, docker=docker, runner=FakeClaudeRunner([]), clock=CLOCK)
     assert docker.calls == []
+
+
+# --- prepare before Docker (Plan 4) ---
+
+
+def run_plan_with_fakes(repo, tmp_path, monkeypatch, script=()):
+    import aba.orchestrator as orchestrator
+    from tests.fakes import FakeDocker
+
+    monkeypatch.setattr(orchestrator, "default_control_root", lambda repo_root: tmp_path / "control-root")
+    docker = FakeDocker()
+    outcome = orchestrator.run_plan(repo, docker=docker, runner=FakeClaudeRunner(list(script)), clock=CLOCK,
+                                    user_claude_md=tmp_path / "none.md")
+    return outcome, docker
+
+
+def test_blocked_run_starts_no_docker(setup, tmp_path, monkeypatch):
+    repo, _, make = setup
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN needs a key")], [])
+    assert driver.run() is RunOutcome.BLOCKED
+    outcome, docker = run_plan_with_fakes(repo, tmp_path, monkeypatch)
+    assert outcome is RunOutcome.BLOCKED
+    assert docker.calls == []
+
+
+def test_finished_run_starts_no_docker(setup, tmp_path, monkeypatch):
+    repo, _, _ = setup
+    state = load_run_state(repo) or None
+    from aba.plan import load_plan
+    from aba.run_state import new_run_state
+    state = new_run_state(load_plan(repo), "20261214-090000")
+    done = {item_id: item.model_copy(update={"status": ItemStatus.DONE, "round": 1}) for item_id, item in state.items.items()}
+    save_run_state(repo, state.model_copy(update={"items": done}))
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "test: finished")
+    outcome, docker = run_plan_with_fakes(repo, tmp_path, monkeypatch)
+    assert outcome is RunOutcome.ALL_ITEMS_DONE
+    assert docker.calls == []
+
+
+def test_cut_off_step_that_changed_the_plan_recovers_before_approval_check(setup, tmp_path, monkeypatch):
+    repo, _, make = setup
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN x")], [])
+    driver.run()
+    # A crash mid-step: marker committed, the plan left changed in the working tree.
+    state = load_run_state(repo)
+    items = {**state.items, "I1": state.items["I1"].model_copy(update={"status": ItemStatus.CODING, "blocked_reason": None})}
+    save_run_state(repo, state.model_copy(update={"items": items, "in_progress": StepMarker(item_id="I1", round=1, role=Role.CODER)}))
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "aba: begin I1 r1 coder")
+    plan_path = repo / "aba/plan.yaml"
+    plan_path.write_text(plan_path.read_text().replace("Add recipes", "Add recipes quickly"))
+    outcome, _ = run_plan_with_fakes(repo, tmp_path, monkeypatch, [coder(text="STATUS: NEEDS_HUMAN stop")])
+    assert outcome is RunOutcome.BLOCKED
+    assert "Add recipes quickly" not in plan_path.read_text()
+    assert any(subject.startswith("aba: discard cut-off I1 r1 coder") for subject in subjects(repo))
+
+
+def test_docker_unavailable_mid_step_is_resumable(setup):
+    from aba.runtime import DockerUnavailable
+
+    repo, _, make = setup
+    driver, runner, workbench = make([coder()], [])
+    workbench.raise_on_execute = DockerUnavailable("Cannot connect to the Docker daemon")
+    assert driver.run() is RunOutcome.DOCKER_UNAVAILABLE
+    assert load_run_state(repo).in_progress == StepMarker(item_id="I1", round=1, role=Role.CODER)
+    assert subjects(repo)[-1] == "aba: begin I1 r1 coder"
+
+    driver, runner, _ = make([coder(text="STATUS: NEEDS_HUMAN stop")], [])
+    assert driver.run() is RunOutcome.BLOCKED
+    assert len(runner.invocations) == 1
+    assert any(subject.startswith("aba: discard cut-off I1 r1 coder") for subject in subjects(repo))
+
+
+# --- the final pass (Plan 4) ---
+
+ITEMS_DONE = [coder(), reply(SHIP), qa("I1"), coder({"src/store.js": "db"}), reply(SHIP), qa("I2")]
+ITEMS_DONE_WORKBENCH = [UNIT_OK, ACCEPT_I1, UNIT_OK, ACCEPT_BOTH]
+
+
+def test_clean_final_check_calls_no_agent(setup):
+    repo, _, make = setup
+    driver, runner, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH)
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert len(runner.invocations) == 6 and driver.final_check.calls == 1
+    findings = (repo / "aba/rounds/final/0-final-check.md").read_text()
+    assert findings.startswith("# final round 0: final-check -> final_check_passed")
+
+
+def test_failed_final_check_goes_coder_reviewer_check(setup):
+    repo, _, make = setup
+    failing = final_result(passed=False, failing_section="packaged run", details="docker compose up failed: port 3000")
+    driver, runner, _ = make([*ITEMS_DONE, coder({"docker-compose.yml": "services: {}"}), reply(SHIP)],
+                             [*ITEMS_DONE_WORKBENCH, UNIT_OK], final_results=[failing, final_result()])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    final_coder, final_reviewer = runner.invocations[6:]
+    assert "coder for item final: Final pass (round 1 of 3)" in final_coder.prompt
+    assert "docker compose up failed: port 3000" in final_coder.prompt
+    assert "aba/rounds/final/1-diff.patch" in final_reviewer.prompt
+    final = load_run_state(repo).items["final"]
+    assert (final.status, final.round, driver.final_check.calls) == (ItemStatus.DONE, 1, 2)
+    assert subjects(repo)[-1] == "aba: final r1 final-check -> final_check_passed"
+
+
+def test_final_check_error_is_step_failure(setup):
+    from aba.verify import FinalCheckError
+
+    repo, _, make = setup
+    errors = [FinalCheckError("scanner wrote no report: semgrep.json") for _ in range(3)]
+    driver, runner, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH, final_results=errors)
+    assert driver.run() is RunOutcome.BLOCKED
+    final = load_run_state(repo).items["final"]
+    assert final.status is ItemStatus.BLOCKED and "scanner wrote no report" in final.blocked_reason
+    assert "could not run" in (repo / "aba/rounds/final/0-final-check-failed-1.md").read_text()
+    assert len(runner.invocations) == 6
+
+
+def test_final_coder_prompt_lists_every_scenario(setup):
+    repo, _, make = setup
+    driver, runner, _ = make([*ITEMS_DONE, coder(text="STATUS: NEEDS_HUMAN stop")], ITEMS_DONE_WORKBENCH,
+                             final_results=[final_result(passed=False)])
+    driver.run()
+    prompt = runner.invocations[6].prompt
+    assert "[S1]" in prompt and "[S2]" in prompt and "Final pass" in prompt
+
+
+def test_old_state_without_final_gets_it(setup):
+    repo, _, make = setup
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN x")], [])
+    driver.run()
+    state = load_run_state(repo)
+    items = {item_id: item for item_id, item in state.items.items() if item_id != "final"}
+    items["I1"] = items["I1"].model_copy(update={"status": ItemStatus.CODING, "blocked_reason": None})
+    save_run_state(repo, state.model_copy(update={"items": items}))
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "test: state from before the final pass")
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN y")], [])
+    driver.run()
+    assert load_run_state(repo).items["final"].status is ItemStatus.PENDING
+
+
+# --- BLOCKED.md, REPORT.md, unblock (Plan 4) ---
+
+
+def round_limit(make):
+    """I1 fails review in all three rounds."""
+    return make([coder(), reply(DO_NOT_SHIP)] * 2 + [coder(text="STATUS: READY\nThird try: wired the button."), reply(DO_NOT_SHIP)],
+                [UNIT_OK, UNIT_OK, UNIT_OK])
+
+
+def test_blocked_md_in_the_blocking_commit(setup):
+    repo, _, make = setup
+    driver, _, _ = round_limit(make)
+    assert driver.run() is RunOutcome.BLOCKED
+    blocked = (repo / "aba/BLOCKED.md").read_text()
+    assert blocked.startswith("# ABA stopped: I1 is blocked\n\n**Why:** round limit")
+    for round_number in (1, 2, 3):
+        assert f"| {round_number} | reviewer | review_failed | DO NOT SHIP |" in blocked
+    assert "Third try: wired the button." in blocked
+    assert "failed review or its checks in all 3 rounds" in blocked
+    assert "## Your guidance" in blocked and "aba unblock . I1" in blocked
+    assert "aba/BLOCKED.md" in run_git(repo, "show", "--name-only", "--format=", "HEAD")
+
+
+def test_needs_human_blocked_md_names_the_reason(setup):
+    repo, _, make = setup
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN needs a Stripe key")], [])
+    driver.run()
+    assert "needs something only you can give: needs a Stripe key" in (repo / "aba/BLOCKED.md").read_text()
+
+
+def test_step_failure_blocked_md_points_at_infrastructure(setup):
+    repo, _, make = setup
+    driver, _, _ = make([unreadable(), unreadable(), unreadable()], [])
+    driver.run()
+    blocked = (repo / "aba/BLOCKED.md").read_text()
+    assert "isn't the code" in blocked and "| 1 | coder | step_failed |" in blocked
+
+
+def test_report_in_the_final_commit(setup):
+    repo, _, make = setup
+    driver, _, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH)
+    driver.run()
+    report = (repo / "aba/REPORT.md").read_text()
+    assert "| S1 | Adding a recipe shows it in the list | I1 | passed | passed |" in report
+    assert "| S2 | Recipes survive a restart | I2 | passed | passed |" in report
+    assert "### I1 r1 coder" in report and "in-memory list" in report
+    assert "src/hash.py:2 md5: weak hash" in report
+    assert "## Run summary" in report and "| final | done | 0 | 0 |" in report
+    assert "aba/REPORT.md" in run_git(repo, "show", "--name-only", "--format=", "HEAD")
+    assert not (repo / "aba/BLOCKED.md").exists()
+
+
+def test_report_how_to_run_uses_app_url(setup):
+    repo, _, make = setup
+    driver, _, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH)
+    driver.run()
+    report = (repo / "aba/REPORT.md").read_text()
+    assert "`aba start .`" in report and "Then open http://localhost:8080." in report
+
+
+def blocked_repo(setup):
+    repo, _, make = setup
+    driver, _, _ = round_limit(make)
+    driver.run()
+    return repo, make
+
+
+def unblock_here(repo, tmp_path, monkeypatch, item_id="I1"):
+    import aba.orchestrator as orchestrator
+
+    monkeypatch.setattr(orchestrator, "default_control_root", lambda repo_root: tmp_path / "control")
+    return orchestrator.unblock(repo, item_id)
+
+
+def test_unblock_resets_item_and_records_guidance(setup, tmp_path, monkeypatch):
+    repo, _ = blocked_repo(setup)
+    blocked = repo / "aba/BLOCKED.md"
+    blocked.write_text(blocked.read_text().replace("(Write here.)", "Use a form submit handler, not onclick."))
+    state = unblock_here(repo, tmp_path, monkeypatch)
+    item = state.items["I1"]
+    assert (item.status, item.round, item.step_attempts, item.blocked_reason) == (ItemStatus.CODING, 1, 0, None)
+    assert item.guidance_path == "aba/rounds/I1/blocked-1/BLOCKED.md" and item.unblock_count == 1
+    assert subjects(repo)[-1] == "aba: unblock I1"
+    assert not run_git(repo, "status", "--porcelain")
+
+
+def test_unblock_archives_rounds(setup, tmp_path, monkeypatch):
+    repo, _ = blocked_repo(setup)
+    unblock_here(repo, tmp_path, monkeypatch)
+    rounds = repo / "aba/rounds/I1"
+    assert sorted(path.name for path in rounds.iterdir() if path.is_file()) == []
+    archived = {path.name for path in (rounds / "blocked-1").iterdir()}
+    assert {"1-coder.md", "3-reviewer.md", "1-diff.patch", "BLOCKED.md"} <= archived
+    assert not (repo / "aba/BLOCKED.md").exists()
+
+
+def test_unblock_refuses_other_uncommitted_changes(setup, tmp_path, monkeypatch):
+    repo, _ = blocked_repo(setup)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "fix.js").write_text("my fix")
+    with pytest.raises(DirtyWorkingTree, match="src/fix.js"):
+        unblock_here(repo, tmp_path, monkeypatch)
+    assert (repo / "src" / "fix.js").read_text() == "my fix"
+    assert load_run_state(repo).items["I1"].status is ItemStatus.BLOCKED
+
+
+def test_unblock_refuses_item_not_blocked(setup, tmp_path, monkeypatch):
+    from aba.orchestrator import UnblockRefused
+
+    repo, _ = blocked_repo(setup)
+    with pytest.raises(UnblockRefused, match="I2 is pending, not blocked"):
+        unblock_here(repo, tmp_path, monkeypatch, "I2")
+    with pytest.raises(UnblockRefused, match="no item 'I9'"):
+        unblock_here(repo, tmp_path, monkeypatch, "I9")
+
+
+def test_unblocked_coder_gets_guidance(setup, tmp_path, monkeypatch):
+    repo, make = blocked_repo(setup)
+    blocked = repo / "aba/BLOCKED.md"
+    blocked.write_text(blocked.read_text().replace("(Write here.)", "Use a form submit handler, not onclick."))
+    unblock_here(repo, tmp_path, monkeypatch)
+    driver, runner, _ = make([coder(text="STATUS: NEEDS_HUMAN still stuck")], [])
+    driver.run()
+    prompt = runner.invocations[0].prompt
+    assert "Use a form submit handler, not onclick." in prompt and "round 1 of 3" in prompt
+
+
+def test_unblock_final_blocked_at_check_returns_to_check(setup, tmp_path, monkeypatch):
+    from aba.verify import FinalCheckError
+
+    repo, _, make = setup
+    driver, _, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH, final_results=[FinalCheckError("docker hiccup")] * 3)
+    assert driver.run() is RunOutcome.BLOCKED
+    state = unblock_here(repo, tmp_path, monkeypatch, "final")
+    assert (state.items["final"].status, state.items["final"].round) == (ItemStatus.PENDING, 0)
+    driver, runner, _ = make([], [])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert runner.invocations == []
+
+
+def test_new_item_after_finish_reruns_final(setup):
+    from tests.helpers import edit_plan
+
+    repo, _, make = setup
+    driver, _, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH)
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    edit_plan(repo, lambda d: (d["items"].append({"id": "I3", "title": "Search", "description": "Search recipes.",
+                                                   "depends_on": ["I2"], "acceptance": ["S3"]}),
+                               d["scenarios"].append({"id": "S3", "description": "Search finds Soup",
+                                                      "steps": ["Search Soup"], "expected": "Soup is listed"})))
+    approve_plan(repo)
+    run_git(repo, "commit", "-q", "-am", "add I3")
+    accept_all = passing(junit(("[S1] a", "passed"), ("[S2] b", "passed"), ("[S3] c", "passed", "I3/spec.ts")))
+    driver, runner, _ = make([coder({"src/search.js": "s"}), reply(SHIP), qa("I3")], [UNIT_OK, accept_all])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert driver.final_check.calls == 1
+    assert "| S3 | Search finds Soup | I3 |" in (repo / "aba/REPORT.md").read_text()
+    assert subjects(repo)[-1] == "aba: final r0 final-check -> final_check_passed"

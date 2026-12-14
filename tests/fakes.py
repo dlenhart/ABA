@@ -169,3 +169,34 @@ class FakeDocker:
 
     def commands(self, prefix: str) -> list[list[str]]:
         return [call for call in self.calls if " ".join(call).startswith(prefix)]
+
+
+# --- fake final check ---
+
+def final_result(passed: bool = True, failing_section: str = "unit tests", details: str = "failed: unit") -> "FinalCheckResult":
+    from aba.verify import FinalCheckResult, GateResult
+
+    names = ("fresh checkout", "unit tests", "acceptance tests", "smoke test", "packaged run", "output scan")
+    sections = tuple(
+        (name, GateResult(True, f"{name}: passed", "") if passed or name != failing_section
+         else GateResult(False, f"{name}: failed", details))
+        for name in names
+    )
+    outcome = "passed" if passed else "failed"
+    return FinalCheckResult(passed, sections, {"S1": outcome, "S2": outcome}, {"S1": outcome, "S2": outcome},
+                            "http://localhost:8080", ("src/hash.py:2 md5: weak hash",))
+
+
+@dataclass
+class FakeFinalCheck:
+    """Scripted final check: each call pops a result, or raises it if it's an exception."""
+
+    results: list = field(default_factory=list)
+    calls: int = 0
+
+    def __call__(self, workbench, plan):
+        self.calls += 1
+        outcome = self.results.pop(0) if self.results else final_result()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome

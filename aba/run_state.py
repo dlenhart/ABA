@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 from typing import Literal
 
-from aba.plan import Plan
+from aba.plan import FINAL_ITEM_ID, Plan
 from aba.policy_gate import Role
 
 
@@ -36,6 +36,9 @@ class ItemState(BaseModel):
     step_attempts: int = 0
     base_commit: str | None = None
     blocked_reason: str | None = None
+    # Set by `aba unblock`: the archived BLOCKED.md (with the user's guidance), given to agents.
+    guidance_path: str | None = None
+    unblock_count: int = 0
 
 
 class StepMarker(BaseModel):
@@ -58,7 +61,9 @@ class RunState(BaseModel):
 
 
 def new_run_state(plan: Plan, run_id: str) -> RunState:
-    return RunState(run_id=run_id, items={item.id: ItemState() for item in plan.items})
+    """Every planned item, then `final` (the final pass), all pending."""
+    items = {item.id: ItemState() for item in plan.items}
+    return RunState(run_id=run_id, items={**items, FINAL_ITEM_ID: ItemState()})
 
 
 def load_run_state(repo_root: Path) -> RunState | None:
@@ -100,6 +105,8 @@ class Outcome(StrEnum):
     QA_PASSED = "qa_passed"
     QA_FAILED = "qa_failed"
     STEP_FAILED = "step_failed"
+    FINAL_CHECK_PASSED = "final_check_passed"
+    FINAL_CHECK_FAILED = "final_check_failed"
 
 
 class RunBlocked(RuntimeError):
@@ -113,6 +120,8 @@ class RunBlocked(RuntimeError):
 class NextStep:
     item_id: str
     role: Role
+    # The driver's own final check (no agent); it takes QA's place in the final item.
+    is_final_check: bool = False
 
 
 _ROLE_FOR_STATUS = {
@@ -137,7 +146,12 @@ def next_step(state: RunState, plan: Plan) -> NextStep | None:
         if unmet:
             raise ValueError(f"item {item.id} is next but depends on unfinished {unmet}")
         return NextStep(item.id, _ROLE_FOR_STATUS[item_state.status])
-    return None
+    final = state.items[FINAL_ITEM_ID]
+    if final.status is ItemStatus.DONE:
+        return None
+    if final.status in (ItemStatus.PENDING, ItemStatus.QA):
+        return NextStep(FINAL_ITEM_ID, Role.QA, is_final_check=True)
+    return NextStep(FINAL_ITEM_ID, _ROLE_FOR_STATUS[final.status])
 
 
 def start_item(state: RunState, item_id: str, base_commit: str) -> RunState:
@@ -151,9 +165,31 @@ def start_item(state: RunState, item_id: str, base_commit: str) -> RunState:
 
 def apply_outcome(state: RunState, item_id: str, outcome: Outcome, reason: str = "") -> RunState:
     current = state.items[item_id]
-    if current.status not in _ACTIVE:
+    # The final check runs while `final` is still pending, so its step failures apply there too.
+    final_check_failed_to_run = (
+        item_id == FINAL_ITEM_ID and current.status is ItemStatus.PENDING and outcome is Outcome.STEP_FAILED
+    )
+    if current.status not in _ACTIVE and not final_check_failed_to_run:
         raise ValueError(f"item {item_id} is {current.status}; no outcome applies")
     return _with_item(state, item_id, _transition(current, outcome, reason))
+
+
+def apply_final_check(state: RunState, passed: bool, head: str) -> RunState:
+    """The final check's verdict. The first check (from PENDING) costs no round: passing ends the
+    run, failing starts round 1 with the coder. Later checks (from QA) end a round like QA does."""
+    current = state.items[FINAL_ITEM_ID]
+    if current.status is ItemStatus.PENDING:
+        if passed:
+            updated = current.model_copy(update={"status": ItemStatus.DONE, "step_attempts": 0})
+        else:
+            updated = current.model_copy(
+                update={"status": ItemStatus.CODING, "round": 1, "step_attempts": 0, "base_commit": head}
+            )
+        return _with_item(state, FINAL_ITEM_ID, updated)
+    if current.status is ItemStatus.QA:
+        outcome = Outcome.QA_PASSED if passed else Outcome.QA_FAILED
+        return _with_item(state, FINAL_ITEM_ID, _transition(current, outcome, ""))
+    raise ValueError(f"the final check doesn't apply while final is {current.status}")
 
 
 def _transition(current: ItemState, outcome: Outcome, reason: str) -> ItemState:
@@ -189,6 +225,24 @@ def _transition(current: ItemState, outcome: Outcome, reason: str) -> ItemState:
         )
 
     raise ValueError(f"no transition from {status} on {outcome}")
+
+
+def unblock_item(state: RunState, item_id: str, guidance_path: str | None) -> RunState:
+    """The user's explicit go-ahead after a block: the item gets a fresh 3 rounds. `final` always
+    goes back to the driver's check first (no agent): it picks up any fix the user committed and
+    gives the coder fresh findings, since the old ones are archived."""
+    current = state.items[item_id]
+    if current.status is not ItemStatus.BLOCKED:
+        raise ValueError(f"item {item_id} is {current.status}, not blocked")
+    restart = (
+        {"status": ItemStatus.PENDING, "round": 0} if item_id == FINAL_ITEM_ID
+        else {"status": ItemStatus.CODING, "round": 1}
+    )
+    updated = current.model_copy(update={
+        **restart, "step_attempts": 0, "blocked_reason": None, "guidance_path": guidance_path,
+        "unblock_count": current.unblock_count + 1,
+    })
+    return _with_item(state, item_id, updated)
 
 
 def _blocked(current: ItemState, reason: str) -> ItemState:

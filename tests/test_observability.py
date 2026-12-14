@@ -98,3 +98,23 @@ def test_summary_counts_rounds_and_cost_per_role():
 def test_render_contains_every_item():
     text = render_run_summary(summarize(RECORDS))
     assert "| I1 | 2 | 3 | coder_ready |" in text and "| I2 |" in text
+
+
+# --- round records (Plan 4) ---
+
+
+def test_round_records_parse_driver_findings(tmp_path):
+    from aba.observability import read_round_records
+
+    (tmp_path / "1-coder.md").write_text("# I1 round 1: coder -> coder_ready\n\nReason: unit tests: 3 ran\n\n"
+                                         "## Agent's final message\n\nSTATUS: READY\nDid it.\n")
+    (tmp_path / "1-reviewer.md").write_text("# I1 round 1: reviewer -> review_failed\n\nReason: DO NOT SHIP\n")
+    (tmp_path / "2-coder-failed-1.md").write_text("# I1 round 2: coder -> step_failed\n\nReason: timed out\n")
+    (tmp_path / "0-final-check.md").write_text("# final round 0: final-check -> final_check_failed\n")
+    (tmp_path / "1-diff.patch").write_text("diff")
+    (tmp_path / "notes.md").write_text("not a findings file")
+    records = read_round_records(tmp_path)
+    assert [(r.round, r.step, r.outcome) for r in records] == [
+        (0, "final-check", "final_check_failed"), (1, "coder", "coder_ready"),
+        (1, "reviewer", "review_failed"), (2, "coder", "step_failed")]
+    assert records[1].reason == "unit tests: 3 ran" and records[1].final_message == "STATUS: READY\nDid it."

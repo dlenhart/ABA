@@ -6,13 +6,23 @@ import os
 import re
 import subprocess
 import xml.etree.ElementTree as ElementTree
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from aba.plan import Plan
 from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY, Role
-from aba.runtime import REPORTS_MOUNT, Workbench
+from aba.runtime import (
+    COMPOSE_FILE,
+    REPORTS_MOUNT,
+    WORKBENCH_REPO_MOUNT,
+    ComposeInvalid,
+    ComposeStack,
+    ComposeUnavailable,
+    Workbench,
+    WorkbenchUnavailable,
+)
 
 
 # --- integrity ---
@@ -52,6 +62,10 @@ def changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
 
 def _digest_path(path: Path) -> str:
     if not path.exists() and not path.is_symlink():
+        return ABSENT
+    # An empty directory holds nothing to protect. Treating it as absent lets ABA create the
+    # protected directories it overlays read-only (and git's clean remove them) at any time.
+    if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
         return ABSENT
     digest = hashlib.sha256()
     if path.is_symlink() or path.is_file():
@@ -301,27 +315,34 @@ class GateResult:
     passed: bool
     summary: str
     details: str
+    # (scenario id, passed | failed | skipped | missing) when an acceptance report was read.
+    scenario_outcomes: tuple[tuple[str, str], ...] = ()
 
 
-def run_unit_test_gate(workbench: Workbench, plan: Plan) -> GateResult:
+def run_unit_test_gate(workbench: Workbench, plan: Plan, directory: str = WORKBENCH_REPO_MOUNT) -> GateResult:
     """Run the plan's unit tests; pass only if they exit 0, at least one ran, and none failed."""
-    report, failure = _run_tests(workbench, plan.run.unit_tests, UNIT_REPORT, "unit tests")
+    report, failure = _run_tests(workbench, plan.run.unit_tests, UNIT_REPORT, "unit tests", directory)
     if failure:
         return failure
     return _judge(report, "unit tests", missing_scenarios=[], skipped_scenarios=[])
 
 
-def run_acceptance_gate(workbench: Workbench, plan: Plan, scenario_ids: tuple[str, ...]) -> GateResult:
+def run_acceptance_gate(
+    workbench: Workbench, plan: Plan, scenario_ids: tuple[str, ...],
+    directory: str = WORKBENCH_REPO_MOUNT, extra_environment: dict[str, str] | None = None,
+    label: str = "acceptance tests",
+) -> GateResult:
     """Run the acceptance suite; every scenario needs a passing test tagged `[<id>]` that lives in
     its owning item's `tests/acceptance/<item>/` folder (tests elsewhere are the coder's, not QA's)."""
     drift = check_playwright_version(workbench)
     if drift is not None:
         return drift
-    report, failure = _run_tests(workbench, plan.run.acceptance_tests, ACCEPTANCE_REPORT, "acceptance tests")
+    report, failure = _run_tests(workbench, plan.run.acceptance_tests, ACCEPTANCE_REPORT, label, directory,
+                                 extra_environment)
     if failure:
         return failure
     owners = {scenario_id: item.id for item in plan.items for scenario_id in item.acceptance}
-    missing, skipped = [], []
+    missing, skipped, outcomes = [], [], []
     for scenario_id in scenario_ids:
         tag = f"[{scenario_id}]"
         tagged = [
@@ -330,9 +351,16 @@ def run_acceptance_gate(workbench: Workbench, plan: Plan, scenario_ids: tuple[st
         ]
         if not tagged:
             missing.append(scenario_id)
+            outcomes.append((scenario_id, "missing"))
         elif any(case.outcome == "skipped" for case in tagged):
             skipped.append(scenario_id)
-    return _judge(report, "acceptance tests", missing, skipped)
+            outcomes.append((scenario_id, "skipped"))
+        elif any(case.outcome == "failed" for case in tagged):
+            outcomes.append((scenario_id, "failed"))
+        else:
+            outcomes.append((scenario_id, "passed"))
+    result = _judge(report, label, missing, skipped)
+    return GateResult(result.passed, result.summary, result.details, tuple(outcomes))
 
 
 PLAYWRIGHT_VERSION_PROBE = (
@@ -376,11 +404,15 @@ def check_denials(denied_tools: list[str]) -> GateResult:
     return GateResult(True, summary, "")
 
 
-def _run_tests(workbench: Workbench, command: str, report_name: str, label: str) -> tuple[TestReport | None, GateResult | None]:
+def _run_tests(
+    workbench: Workbench, command: str, report_name: str, label: str,
+    directory: str = WORKBENCH_REPO_MOUNT, extra_environment: dict[str, str] | None = None,
+) -> tuple[TestReport | None, GateResult | None]:
     workbench.clear_report(report_name)
-    result = workbench.execute(
-        command, {"ABA_REPORT_PATH": f"{REPORTS_MOUNT}/{report_name}"}, GATE_TIMEOUT_SECONDS
-    )
+    if directory != WORKBENCH_REPO_MOUNT:
+        command = f"cd {directory} && {command}"
+    environment = {**(extra_environment or {}), "ABA_REPORT_PATH": f"{REPORTS_MOUNT}/{report_name}"}
+    result = workbench.execute(command, environment, GATE_TIMEOUT_SECONDS)
     # The tests ran agent-written code: anything it left running (an app server the test runner
     # failed to stop) must not keep writing while the driver reads the report, checks, and commits.
     workbench.quiesce()
@@ -406,3 +438,420 @@ def _judge(report: TestReport, label: str, missing_scenarios: list[str], skipped
     problems += [f"no test for scenario {scenario_id}" for scenario_id in missing_scenarios]
     problems += [f"skipped test for scenario {scenario_id}" for scenario_id in skipped_scenarios]
     return GateResult(not problems, summary, "\n".join(problems))
+
+
+# --- compose validation ---
+# The app's docker-compose.yml was written by agents and runs on the user's Docker, which can reach
+# the Mac's files. Only known-safe keys are accepted (an allowlist, like the git config audit), on
+# the model `docker compose config` resolved, so includes, extends, and interpolation are seen.
+
+_TOP_LEVEL_KEYS = frozenset({"name", "services", "networks", "volumes"})
+_SERVICE_KEYS = frozenset({
+    "image", "build", "command", "entrypoint", "environment", "env_file", "ports", "expose",
+    "depends_on", "volumes", "networks", "restart", "healthcheck", "working_dir", "user", "labels",
+    "init", "stop_grace_period", "stop_signal", "tmpfs", "read_only", "pull_policy", "profiles",
+    "hostname", "extra_hosts", "ulimits", "shm_size", "platform",
+})
+_BUILD_KEYS = frozenset({"context", "dockerfile", "dockerfile_inline", "args", "target", "labels", "network"})
+_NETWORK_KEYS = frozenset({"name", "driver", "internal", "labels", "ipam"})
+_VOLUME_KEYS = frozenset({"name", "labels", "driver"})
+_MOUNT_KEYS = frozenset({"type", "source", "target", "read_only", "bind", "volume", "tmpfs", "consistency"})
+_BIND_OPTION_KEYS = frozenset({"create_host_path"})
+_ENV_FILE_KEYS = frozenset({"path", "required", "format"})
+_SERVICE_NETWORK_KEYS = frozenset({"aliases"})
+
+
+def check_compose_config(resolved: dict, repo_root: Path) -> list[str]:
+    """Findings for a resolved compose model (`docker compose config --format json
+    --no-env-resolution`); an empty list means it may run."""
+    repo = repo_root.resolve()
+    findings = [f"{key} is not allowed" for key in resolved if key not in _TOP_LEVEL_KEYS and not key.startswith("x-")]
+    networks = resolved.get("networks") or {}
+    volumes = resolved.get("volumes") or {}
+    project = str(resolved.get("name", ""))
+    for name, network in networks.items():
+        findings += _check_keys(f"networks.{name}", network, _NETWORK_KEYS)
+        network = network or {}
+        findings += _check_project_scoped_name(f"networks.{name}", network, project, name)
+        if network.get("driver", "bridge") != "bridge":
+            findings.append(f"networks.{name}.driver must be bridge")
+        if network.get("ipam"):
+            findings.append(f"networks.{name}.ipam is not allowed")
+    for name, volume in volumes.items():
+        findings += _check_keys(f"volumes.{name}", volume, _VOLUME_KEYS)
+        findings += _check_project_scoped_name(f"volumes.{name}", volume or {}, project, name)
+        if (volume or {}).get("driver", "local") != "local":
+            findings.append(f"volumes.{name}.driver must be local")
+    for name, service in (resolved.get("services") or {}).items():
+        findings += _check_service(f"services.{name}", service or {}, repo, set(networks) | {"default"}, set(volumes))
+    return findings
+
+
+def _check_project_scoped_name(where: str, declaration: dict, project: str, key: str) -> list[str]:
+    """A custom `name:` could attach the stack to a volume or network it doesn't own (ABA's own
+    Postgres data, another project's). Compose fills in `<project>_<key>`; nothing else passes."""
+    expected = f"{project}_{key}"
+    actual = declaration.get("name", expected)
+    return [] if actual == expected else [f"{where}.name must be {expected} (the project's own), not {actual}"]
+
+
+def _check_service(where: str, service: dict, repo: Path, networks: set[str], volumes: set[str]) -> list[str]:
+    findings = _check_keys(where, service, _SERVICE_KEYS)
+    build = service.get("build")
+    if build is not None:
+        findings += _check_keys(f"{where}.build", build, _BUILD_KEYS)
+        context = str(build.get("context", "."))
+        if "://" in context or context.startswith("git@"):
+            findings.append(f"{where}.build.context must be a folder in the repo, not {context}")
+        elif not _inside(context, repo):
+            findings.append(f"{where}.build.context is outside the repo: {context}")
+        elif build.get("dockerfile") and not _inside(str(Path(context) / build["dockerfile"]), repo):
+            findings.append(f"{where}.build.dockerfile is outside the repo: {build['dockerfile']}")
+        if build.get("network", "default") != "default":
+            findings.append(f"{where}.build.network is not allowed")
+    for index, mount in enumerate(service.get("volumes") or []):
+        findings += _check_mount(f"{where}.volumes[{index}]", mount, repo, volumes)
+    for index, env_file in enumerate(service.get("env_file") or []):
+        findings += _check_keys(f"{where}.env_file[{index}]", env_file, _ENV_FILE_KEYS)
+        if not _inside(str(env_file.get("path", "")), repo):
+            findings.append(f"{where}.env_file[{index}] is outside the repo: {env_file.get('path')}")
+    for name, options in (service.get("networks") or {}).items():
+        if name not in networks:
+            findings.append(f"{where}.networks.{name} is not a network this file declares")
+        findings += _check_keys(f"{where}.networks.{name}", options, _SERVICE_NETWORK_KEYS)
+    return findings
+
+
+def _check_mount(where: str, mount: dict, repo: Path, volumes: set[str]) -> list[str]:
+    findings = _check_keys(where, mount, _MOUNT_KEYS)
+    kind = mount.get("type")
+    source = str(mount.get("source") or "")
+    if kind == "bind":
+        findings += _check_keys(f"{where}.bind", mount.get("bind"), _BIND_OPTION_KEYS)
+        if "docker.sock" in source or "docker.sock" in str(Path(source).resolve()):
+            findings.append(f"{where} mounts the Docker socket")
+        elif not _inside(source, repo):
+            findings.append(f"{where} binds a path outside the repo: {source}")
+        elif mount.get("read_only") is not True:
+            # A writable bind of the repo lets the app plant git hooks, .claude settings, or
+            # scripts that later run on the Mac, outside any container. Writable data belongs
+            # in named volumes or tmpfs.
+            findings.append(f"{where} binds {source} writable; add :ro (writable data goes in a named volume)")
+    elif kind == "volume":
+        if source and source not in volumes:
+            findings.append(f"{where} uses volume {source}, which this file doesn't declare")
+    elif kind != "tmpfs":
+        findings.append(f"{where}: mount type {kind} is not allowed")
+    return findings
+
+
+def _check_keys(where: str, value: object, allowed: frozenset[str]) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        return [f"{where} must be a mapping"]
+    return [f"{where}.{key} is not allowed" for key in value if key not in allowed]
+
+
+def _inside(path_text: str, repo: Path) -> bool:
+    """Whether the path, with symlinks followed on the host, stays inside the repo."""
+    if not path_text:
+        return False
+    return Path(path_text).resolve().is_relative_to(repo)
+
+
+def describe_compose_rules(plan: Plan) -> str:
+    """The compose rules in plain words, for the coder's and reviewer's prompts."""
+    if plan.package is not None:
+        target = (f"The app is the `{plan.package.service}` service, listening on port {plan.package.port} inside the "
+                  f"stack. ABA tests it at `http://{plan.package.service}:{plan.package.port}`.")
+    else:
+        target = "This is a CLI app: ABA checks that the compose file builds."
+    return "\n".join([
+        f"`{COMPOSE_FILE}` at the repo root defines the app and its services; ABA validates it before running it.",
+        target,
+        "Allowed service keys: " + ", ".join(sorted(_SERVICE_KEYS)) + ".",
+        "Build: only " + ", ".join(sorted(_BUILD_KEYS - {"network"})) + ", with the context inside the repo.",
+        "The app's Dockerfile must end with a non-root `USER` (the final pass's Semgrep scan fails a root container).",
+        "Mounts: named volumes declared in the file, tmpfs, or read-only (`:ro`) bind mounts of paths inside "
+        "the repo. Never a writable bind, the Docker socket, or a path outside the repo.",
+        "Volumes and networks keep the names compose gives them: no custom `name:`.",
+        "Anything else (privileged, cap_add, network_mode, pid, ipc, devices, security_opt, container_name, "
+        "secrets, configs, external networks or volumes, volume driver options) is refused.",
+    ])
+
+
+# --- output scan ---
+# Deterministic scanners over the finished app, in the workbench: gitleaks for secrets, Semgrep's
+# default rules for dangerous code. A guard against agents steered, by something they read, into
+# writing something harmful into an app the user then runs.
+
+SCAN_DIRECTORY = "/tmp/aba-scan"
+SEMGREP_RULES = "/opt/semgrep/rules/default.yml"
+GITLEAKS_REPORT = "gitleaks.json"
+SEMGREP_REPORT = "semgrep.json"
+SCAN_TIMEOUT_SECONDS = 900
+# Files that tell a scanner to skip things. Agents write the repo, so none of them count.
+# Deleted wherever they are in the scan copy; an empty root .semgrepignore then also turns off
+# Semgrep's default ignore list (tests/, vendor/, build/, ...), where code could otherwise hide.
+SUPPRESSION_FILES: tuple[str, ...] = (".semgrepignore", ".gitleaksignore", ".gitleaks.toml", ".gitignore")
+_SEMGREP_RULE_PREFIX = "opt.semgrep.rules."
+
+
+class FinalCheckError(RuntimeError):
+    """The final check couldn't run (a scanner, Docker, or Compose failed): not the coder's to fix."""
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    gate: GateResult
+    notes: tuple[str, ...]  # Semgrep WARNING and INFO findings, listed in REPORT.md
+
+
+def fresh_clone_command(directory: str) -> str:
+    """Clone the committed repo inside the workbench. A clone, not `git archive`: an agent-written
+    `export-ignore` attribute could hide files from an archive."""
+    return (f"rm -rf {directory} && git -c safe.directory='*' clone -q --no-hardlinks "
+            f"{WORKBENCH_REPO_MOUNT} {directory}")
+
+
+def run_output_scan(workbench: Workbench) -> ScanResult:
+    names = " -o ".join(f"-name {name}" for name in SUPPRESSION_FILES)
+    copy = workbench.execute(
+        fresh_clone_command(SCAN_DIRECTORY)
+        + f" && cd {SCAN_DIRECTORY} && rm -rf .git && find . \\( {names} \\) -exec rm -rf {{}} + && : > .semgrepignore",
+        {}, SCAN_TIMEOUT_SECONDS,
+    )
+    if copy.exit_code != 0:
+        raise FinalCheckError(f"could not copy the repo for scanning: {copy.output_tail[-1000:]}")
+    workbench.clear_report(GITLEAKS_REPORT)
+    workbench.execute(
+        f"gitleaks dir {SCAN_DIRECTORY} --no-banner --redact --report-format json "
+        f"--report-path {REPORTS_MOUNT}/{GITLEAKS_REPORT} --exit-code 0",
+        {}, SCAN_TIMEOUT_SECONDS,
+    )
+    workbench.clear_report(SEMGREP_REPORT)
+    workbench.execute(
+        f"semgrep scan --config {SEMGREP_RULES} --disable-nosem --metrics off --json "
+        f"--output {REPORTS_MOUNT}/{SEMGREP_REPORT} {SCAN_DIRECTORY}",
+        {}, SCAN_TIMEOUT_SECONDS,
+    )
+    allow_comments = workbench.execute(f"grep -rl 'gitleaks:allow' {SCAN_DIRECTORY} || true", {}, 120)
+    workbench.quiesce()
+
+    gitleaks_text = workbench.read_report(GITLEAKS_REPORT)
+    semgrep_text = workbench.read_report(SEMGREP_REPORT)
+    if gitleaks_text is None or semgrep_text is None:
+        missing = [name for name, text in ((GITLEAKS_REPORT, gitleaks_text), (SEMGREP_REPORT, semgrep_text)) if text is None]
+        raise FinalCheckError(f"scanner wrote no report: {', '.join(missing)}")
+    findings = parse_gitleaks_report(gitleaks_text)
+    failing, notes = parse_semgrep_report(semgrep_text)
+    findings += failing
+    findings += [
+        f"{_strip_scan_prefix(path)}: a `gitleaks:allow` comment; secrets may not be exempted"
+        for path in allow_comments.output_tail.split() if path.startswith(SCAN_DIRECTORY)
+    ]
+    summary = f"output scan: {len(findings)} finding(s) that fail, {len(notes)} note(s)"
+    return ScanResult(GateResult(not findings, summary, "\n".join(findings)), tuple(notes))
+
+
+def parse_gitleaks_report(text: str) -> list[str]:
+    """One line per finding: file, line, rule. Never the secret or the matched text: findings
+    are committed into the repo."""
+    try:
+        entries = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise FinalCheckError(f"gitleaks report is not JSON: {error}") from error
+    return [
+        f"{_strip_scan_prefix(str(entry.get('File', '?')))}:{entry.get('StartLine', '?')} "
+        f"{entry.get('RuleID', '?')}: {entry.get('Description', '')}".rstrip(": ")
+        for entry in entries or []
+    ]
+
+
+def parse_semgrep_report(text: str) -> tuple[list[str], list[str]]:
+    """(ERROR-severity findings, which fail; everything else, kept as notes)."""
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise FinalCheckError(f"semgrep report is not JSON: {error}") from error
+    failing, notes = [], []
+    for result in document.get("results") or []:
+        extra = result.get("extra") or {}
+        check_id = str(result.get("check_id", "?")).removeprefix(_SEMGREP_RULE_PREFIX)
+        line = f"{_strip_scan_prefix(str(result.get('path', '?')))}:{(result.get('start') or {}).get('line', '?')} " \
+               f"{check_id}: {str(extra.get('message', '')).strip()[:300]}"
+        (failing if extra.get("severity") == "ERROR" else notes).append(line)
+    return failing, notes
+
+
+def _strip_scan_prefix(path: str) -> str:
+    return path.removeprefix(SCAN_DIRECTORY + "/").removeprefix("/scan/")
+
+
+# --- final check ---
+# The final pass: what the driver itself runs once every item is done. A fresh checkout proves the
+# app builds from what's committed; the packaged run proves the user's `docker compose up` works.
+
+FINAL_CHECKOUT = "/tmp/aba-final"
+SMOKE_SETTLE_SECONDS = 15
+SMOKE_STOP_SECONDS = 30
+CLI_SMOKE_TIMEOUT_SECONDS = 60
+COMPOSE_UP_TIMEOUT_SECONDS = 600
+COMPOSE_BUILD_TIMEOUT_SECONDS = 1800
+
+
+@dataclass(frozen=True)
+class FinalCheckResult:
+    passed: bool
+    sections: tuple[tuple[str, GateResult], ...]
+    workbench_scenarios: dict[str, str]
+    packaged_scenarios: dict[str, str]
+    app_url: str | None  # where `aba start` serves the app on the host, if it publishes a port
+    notes: tuple[str, ...]
+
+
+FinalCheck = Callable[[Workbench, Plan], FinalCheckResult]
+
+
+def run_final_check(workbench: Workbench, plan: Plan, stack: ComposeStack) -> FinalCheckResult:
+    """Every failure is reported together so the coder can fix them in one round, except a failed
+    install or build, after which nothing else can run."""
+    checkout = run_fresh_checkout(workbench, plan)
+    if not checkout.passed:
+        return FinalCheckResult(False, (("fresh checkout", checkout),), {}, {}, None, ())
+    every_scenario = tuple(scenario.id for scenario in plan.scenarios)
+    unit = run_unit_test_gate(workbench, plan, directory=FINAL_CHECKOUT)
+    acceptance = run_acceptance_gate(workbench, plan, every_scenario, directory=FINAL_CHECKOUT)
+    smoke = run_smoke_test(workbench, plan, FINAL_CHECKOUT)
+    packaged, app_url = run_packaged_check(workbench, plan, stack)
+    scan = run_output_scan(workbench)
+    sections = (
+        ("fresh checkout", checkout), ("unit tests", unit), ("acceptance tests", acceptance),
+        ("smoke test", smoke), ("packaged run", packaged), ("output scan", scan.gate),
+    )
+    return FinalCheckResult(
+        passed=all(gate.passed for _, gate in sections),
+        sections=sections,
+        workbench_scenarios=dict(acceptance.scenario_outcomes),
+        packaged_scenarios=dict(packaged.scenario_outcomes),
+        app_url=app_url,
+        notes=scan.notes,
+    )
+
+
+def run_fresh_checkout(workbench: Workbench, plan: Plan) -> GateResult:
+    clone = workbench.execute(fresh_clone_command(FINAL_CHECKOUT), {}, 300)
+    if clone.exit_code != 0:
+        raise FinalCheckError(f"could not clone the repo in the workbench: {clone.output_tail[-1000:]}")
+    result = workbench.execute(f"cd {FINAL_CHECKOUT} && ({plan.run.install}) && ({plan.run.build})", {},
+                               GATE_TIMEOUT_SECONDS)
+    workbench.quiesce()
+    if result.timed_out:
+        return GateResult(False, f"fresh checkout: install and build timed out after {GATE_TIMEOUT_SECONDS}s", result.output_tail)
+    if result.exit_code != 0:
+        return GateResult(False, f"fresh checkout: install or build exited {result.exit_code}", result.output_tail)
+    return GateResult(True, "fresh checkout: install and build passed", "")
+
+
+# Runs `start` in the background; it must still be running after the settle time, `stop` must
+# succeed, and the app must then exit. A finished child stays a zombie until waited for, so
+# liveness is read from /proc rather than `kill -0`.
+_SMOKE_SCRIPT = """
+alive() { state=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -c1); [ -n "$state" ] && [ "$state" != Z ]; }
+rm -f /tmp/aba-smoke.timeout
+cd {directory} && ( {start} ) > /tmp/aba-smoke.log 2>&1 &
+app=$!
+sleep {settle}
+if ! alive $app; then echo "start exited within {settle}s"; tail -n 50 /tmp/aba-smoke.log; exit 1; fi
+cd {directory} && ( {stop} ) || { echo "stop exited non-zero"; tail -n 50 /tmp/aba-smoke.log; exit 1; }
+( sleep {stop_seconds}; touch /tmp/aba-smoke.timeout; kill -KILL $app 2>/dev/null ) &
+wait $app
+if [ -e /tmp/aba-smoke.timeout ]; then echo "the app was still running {stop_seconds}s after stop"; exit 1; fi
+echo "smoke test passed"
+"""
+
+
+def run_smoke_test(workbench: Workbench, plan: Plan, directory: str) -> GateResult:
+    if plan.app_kind == "cli":
+        result = _smoke_cli(workbench, plan, directory)
+    else:
+        # The plan's commands go in last, so nothing in them is ever treated as a placeholder.
+        script = (_SMOKE_SCRIPT.replace("{directory}", directory).replace("{settle}", str(SMOKE_SETTLE_SECONDS))
+                  .replace("{stop_seconds}", str(SMOKE_STOP_SECONDS))
+                  .replace("{start}", plan.run.start).replace("{stop}", plan.run.stop))
+        execution = workbench.execute(script, {}, SMOKE_SETTLE_SECONDS + SMOKE_STOP_SECONDS + 120)
+        result = (GateResult(True, "smoke test: started, kept running, and stopped", "")
+                  if execution.exit_code == 0 and not execution.timed_out
+                  else GateResult(False, "smoke test: the app did not start, keep running, and stop cleanly",
+                                  execution.output_tail))
+    workbench.quiesce()
+    return result
+
+
+def _smoke_cli(workbench: Workbench, plan: Plan, directory: str) -> GateResult:
+    for name, command in (("start", plan.run.start), ("stop", plan.run.stop)):
+        execution = workbench.execute(f"cd {directory} && ({command})", {}, CLI_SMOKE_TIMEOUT_SECONDS)
+        if execution.timed_out or execution.exit_code != 0:
+            return GateResult(False, f"smoke test: `{name}` did not exit 0 within {CLI_SMOKE_TIMEOUT_SECONDS}s",
+                              execution.output_tail)
+    return GateResult(True, "smoke test: start and stop exited 0", "")
+
+
+def run_packaged_check(workbench: Workbench, plan: Plan, stack: ComposeStack) -> tuple[GateResult, str | None]:
+    """Validate the compose file, then bring the stack up (web/api) or build it (cli) and, for
+    web/api, re-run the acceptance suite against it. The stack is always torn down."""
+    try:
+        stack.require_compose()
+    except ComposeUnavailable as error:
+        raise FinalCheckError(str(error)) from error
+    stack.down()  # a stack left behind by a crashed run
+    findings, resolved = _validate_compose(plan, stack)
+    if findings:
+        return GateResult(False, "packaged run: docker-compose.yml was refused", "\n".join(findings)), None
+    app_url = _published_url(plan, resolved)
+    try:
+        if plan.app_kind == "cli" or plan.package is None:
+            build = stack.build(COMPOSE_BUILD_TIMEOUT_SECONDS)
+            if not build.succeeded:
+                return GateResult(False, "packaged run: docker compose build failed", (build.stdout + build.stderr)[-4000:]), app_url
+            return GateResult(True, "packaged run: docker compose build passed", ""), app_url
+        stack.write_ports_reset_override(sorted(resolved.get("services") or {}))
+        up = stack.up(COMPOSE_UP_TIMEOUT_SECONDS)
+        if not up.succeeded:
+            return GateResult(False, "packaged run: docker compose up failed", (up.stdout + up.stderr)[-4000:]), app_url
+        try:
+            stack.connect(workbench.name, plan.package.service)
+        except WorkbenchUnavailable as error:
+            return GateResult(False, "packaged run: the app's container isn't running", str(error)), app_url
+        url = f"http://{plan.package.service}:{plan.package.port}"
+        gate = run_acceptance_gate(
+            workbench, plan, tuple(scenario.id for scenario in plan.scenarios), directory=FINAL_CHECKOUT,
+            extra_environment={"ABA_APP_URL": url}, label=f"packaged acceptance tests (ABA_APP_URL={url})",
+        )
+        return gate, app_url
+    finally:
+        stack.down()
+
+
+def _validate_compose(plan: Plan, stack: ComposeStack) -> tuple[list[str], dict]:
+    if not stack.compose_file.is_file():
+        return [f"there is no {COMPOSE_FILE} at the repo root"], {}
+    try:
+        resolved = stack.resolved_config()
+    except ComposeInvalid as error:
+        return [str(error)], {}
+    findings = check_compose_config(resolved, stack.compose_file.parent)
+    if plan.package is not None and plan.package.service not in (resolved.get("services") or {}):
+        findings.append(f"the plan's package service `{plan.package.service}` is not in {COMPOSE_FILE}")
+    return findings, resolved
+
+
+def _published_url(plan: Plan, resolved: dict) -> str | None:
+    if plan.package is None or plan.app_kind == "cli":
+        return None
+    service = (resolved.get("services") or {}).get(plan.package.service) or {}
+    for port in service.get("ports") or []:
+        if isinstance(port, dict) and int(port.get("target", 0)) == plan.package.port and port.get("published"):
+            return f"http://localhost:{port['published']}"
+    return None

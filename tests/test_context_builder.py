@@ -108,8 +108,8 @@ def test_missing_placeholder_raises(plan, tmp_path, monkeypatch):
 COMMON = ["item_id", "item_title", "item_description", "round", "max_rounds", "scenarios",
           "prior_findings", "user_guidance", "acceptance_directory", "run_commands"]
 REQUIRED_PLACEHOLDERS = {
-    Role.CODER: COMMON + ["workbench_name"],
-    Role.REVIEWER: COMMON + ["review_diff_path"],
+    Role.CODER: COMMON + ["workbench_name", "packaging_rules"],
+    Role.REVIEWER: COMMON + ["review_diff_path", "packaging_rules"],
     Role.QA: COMMON + ["workbench_name", "review_diff_path"],
 }
 
@@ -154,3 +154,9 @@ def test_literal_dollar_signs_escaped(plan):
 def test_prompt_says_how_to_write_files_and_run_commands(plan, role):
     text = build_role_prompt(context(plan, role), plan)
     assert "Write and Edit tools" in text and "no `-i`" in text
+
+
+def test_packaging_rules_in_coder_and_reviewer_prompts(plan):
+    for role in (Role.CODER, Role.REVIEWER):
+        prompt = build_role_prompt(context(plan, role), plan)
+        assert "docker-compose.yml" in prompt and "non-root `USER`" in prompt

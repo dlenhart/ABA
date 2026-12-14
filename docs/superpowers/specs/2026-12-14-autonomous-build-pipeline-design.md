@@ -205,6 +205,8 @@ aba/workbench.Dockerfile    # optional: what the app's workbench needs beyond AB
   each with a version)
 - `run`: how to install, build, start, and stop the app, and run unit tests (all run in the
   workbench)
+- `package` (web and API apps; added in Plan 4): the `docker-compose.yml` service that is the app
+  and the port it listens on, so the final pass can test the packaged app
 - `items`: id, title, description, `depends_on`, and `acceptance` (list of scenario ids)
 - `scenarios`: id, description, steps, expected result
 
@@ -465,7 +467,14 @@ it is local, from what `claude -p --output-format json` already returns. `REPORT
 - **Required of Plan 5 (planning):** the acceptance test runner's configuration lives inside
   `tests/acceptance/` (protected) and the plan's `acceptance_tests` command points at it, so the
   coder can't change which tests run or how they're reported. Remaining gap, accepted: the runner
-  still executes in a dependency tree the coder controls (e.g. `node_modules`).
+  still executes in a dependency tree the coder controls (e.g. `node_modules`). *Added in Plan 4:*
+  - web and API plans carry `package: {service, port}`: the compose service that is the app and the
+    port it listens on inside the stack (`aba/plan.yaml` refuses a web/API plan without it);
+  - the acceptance runner configuration uses `ABA_APP_URL` as the base URL when it is set and then
+    starts no app of its own (Playwright: `webServer` only when `ABA_APP_URL` is unset);
+  - the packaging item's scenarios can't need Docker (QA has none); the final pass proves the
+    compose path, so packaging is usually folded into an item whose scenarios QA can test;
+  - the app's Dockerfile ends with a non-root `USER` (Semgrep's default rules fail a root container).
 
 ### Driver testing
 
@@ -495,22 +504,41 @@ tiny sample plan end to end with real Claude and a real workbench.
 
 ### Final pass
 
-After all items are DONE, as a synthetic **final** item with its own 3 rounds (coder gets the
-failures; review and QA run as usual):
+After all items are DONE, as a synthetic **final** item with its own 3 rounds. *Revised with the
+user in Plan 4:* the item starts with the **driver's own check** (no agent). If it passes, the run is
+done without another agent call. If it fails, the coder gets the failures, the reviewer reviews, and
+the driver's check runs again in QA's place (QA has nothing it may edit: every item's acceptance
+tests are frozen). The first check costs no round; round 3's failing check blocks `final`.
 
-1. Clean install from a fresh checkout in the workbench, full unit test suite, full acceptance
-   suite, start/stop smoke test.
-2. **Packaged run:** the driver validates the app's `docker-compose.yml` (section 9), runs `docker
-   compose up --build` on the host, and QA re-runs the full acceptance suite against that stack,
-   proving the user's Docker path works, not just the dev setup.
+1. Clean install from a fresh checkout in the workbench (`git clone` to `/tmp/aba-final`, then the
+   plan's `install` and `build`), full unit test suite, full acceptance suite, start/stop smoke test
+   (web/API: `start` still running after 15 s, `stop` exits 0, the app gone within 30 s; CLI: both
+   exit 0). A failed install or build ends the check; otherwise every failure is reported together.
+2. **Packaged run:** the driver validates the app's `docker-compose.yml` (section 9). Web/API: it
+   runs `docker compose up --build --wait` on the host as project `aba-<id>-final`, with every
+   service's host ports removed (`ports: !reset []`, Compose ≥ 2.24), attaches the workbench to the
+   stack's networks, and re-runs the full acceptance suite with
+   `ABA_APP_URL=http://<package.service>:<package.port>`, proving the user's Docker path works, not
+   just the dev setup. CLI: `docker compose build` only. The stack is always torn down, by project
+   label too, so a broken compose file can't strand it.
+3. **Output scan:** deterministic scanners run over a fresh clone in the workbench: gitleaks (any
+   finding fails) and Semgrep with its `p/default` rules baked into the image at build time (ERROR
+   fails; WARNING and INFO go to the report). Suppressions are ignored: `.semgrepignore`,
+   `.gitleaksignore`, `.gitleaks.toml`, and `.gitignore` are deleted at any depth in the copy, an
+   empty root `.semgrepignore` turns off Semgrep's default ignore list (`tests/`, `vendor/`, ...),
+   Semgrep runs with
+   `--disable-nosem`, and a `gitleaks:allow` comment is itself a finding. Findings name file, line,
+   and rule, never the secret. HEAD only, not git history, so every finding is the coder's to fix.
+   This guards against agents being steered, by content they read, into writing something harmful
+   into an app the user then runs.
 
-3. **Output scan:** deterministic scanners run over the whole repo in the workbench: a secret scanner
-   (gitleaks) and a static-analysis scan (Semgrep, default rule set). Findings fail the final item
-   like a test failure. This guards against agents being steered, by content they read, into
-   writing something harmful into an app the user then runs.
+A check that can't run (Docker, Compose missing or older than 2.24, a scanner writing no report) is
+a step failure, retried twice, not a round.
 
-Then the driver writes `aba/REPORT.md`: how to run the app, scenario results, the decision log, the
-run summary from observability (section 4), and any notes.
+Then the driver writes `aba/REPORT.md`, in the same commit as `final` reaching DONE: how to run the
+app (`aba start .`, `docker compose up --build`, the published URL), scenario results in the
+workbench and in the packaged app, items with rounds and unblocks, the decision log, scan warnings,
+and the run summary from observability (section 4).
 
 ## 6. Decisions without the human
 
@@ -524,14 +552,27 @@ run summary from observability (section 4), and any notes.
 
 When an item is BLOCKED (round limit, `NEEDS_HUMAN`, or repeated step failure), the driver:
 
-1. Writes `aba/BLOCKED.md`: the item, what was tried each round, why each attempt failed, the
-   coder's best guess at the cause, and what is needed from the user.
+1. Writes `aba/BLOCKED.md`, in the same commit as the transition: the item, what was tried each round
+   and why each attempt failed (from the round findings files), the coder's last final message as
+   its best account of the cause, what is needed from the user (by cause: the `NEEDS_HUMAN` reason,
+   the round limit, or repeated step failures, i.e. infrastructure), and a "Your guidance" heading.
 2. Commits state, raises a macOS notification and terminal bell, and exits non-zero.
 
 The user answers by editing the plan or code and committing (or writing guidance into
-`BLOCKED.md`), then runs `aba unblock <item>`, which resets that item's rounds to 1 and passes
-`BLOCKED.md` to the coder as context. `aba run` refuses to continue while an item is BLOCKED and not
-explicitly unblocked. If the plan was edited, `aba approve` is required as well.
+`BLOCKED.md`, which may stay uncommitted), then runs `aba unblock <repo> <item>`. It refuses any
+other uncommitted change, moves the item's round files and `BLOCKED.md` to
+`aba/rounds/<item>/blocked-<n>/` (history is archived, never overwritten), resets the item to
+round 1 (`final` always goes back to the driver's check: it picks up the user's committed fix and
+gives the coder fresh findings; decided with the user after the Plan 4 review), and commits.
+Items added to a finished plan reset `final`, so the final pass runs again over the whole app. Every agent
+on that item then gets the archived `BLOCKED.md`, guidance included. `aba run` refuses to continue
+while an item is BLOCKED and not explicitly unblocked, and says so before starting Docker. If the
+plan was edited, `aba approve` is required as well.
+
+*Settled in Plan 4:* `aba run` exits `0` done, `1` error or refusal, `2` blocked, `3` usage limit,
+`4` Docker unreachable. A Docker outage mid-step leaves the step's in-progress marker committed, so
+the next `aba run` resumes it like any cut-off step. Notifications pass agent text to `osascript`
+only as an argument, never as script.
 
 Phone push is a possible addition; anything that sends data off the machine needs the user's
 sign-off.
@@ -547,7 +588,18 @@ exercised in the final pass's packaged run.
 - **`aba start <repo>`** (safer): validates `docker-compose.yml`, then runs `docker compose up`.
   Validation refuses: `privileged`, `cap_add`, `network_mode: host`, `pid: host`, any mount of the
   Docker socket, and any bind mount outside the repo. This matters because the compose file was
-  written by agents and runs on the user's Docker.
+  written by agents and runs on the user's Docker. *Settled in Plan 4, with the user:* an
+  **allowlist**, checked on `docker compose config --format json --no-env-resolution` (includes,
+  extends, and interpolation resolved; env files kept as paths so they can be checked). Only listed
+  top-level, service, build, network, and volume keys pass; bind sources, build contexts, and env
+  files must resolve (symlinks followed) inside the repo; binds must be read-only (a writable bind
+  of the repo lets the app plant git hooks or `.claude` settings that run on the Mac); named volumes
+  must be declared and may not use driver options; volume and network names must be compose's own
+  `<project>_<key>` (a custom name could attach to ABA's or another project's); networks must be
+  bridge and not external. Validation and `up` use one environment, so `${VAR}` resolves the same in
+  both. *From the Plan 4 review, with the user:* `aba start` uses the same minimal environment as the
+  final pass (the user's shell secrets never reach agent-written compose; the repo's `.env` still
+  does) and passes `-p <folder>` so a `name:` in the file can't redirect it.
 - **Plain `docker compose up`** works too; it's the user's choice to skip validation.
 - `REPORT.md` gives both commands and the URLs/ports.
 
@@ -568,7 +620,7 @@ aba/                 # Python package, one module per harness stage (see Vocabul
 prompts/             # role prompts: coder.md, reviewer.md, qa.md
 schema/              # plan.yaml schema (versioned)
 workbench/           # base.Dockerfile (apps add theirs as aba/workbench.Dockerfile)
-bin/aba              # CLI: run, start, approve, unblock
+aba/cli.py           # CLI: run, start, approve, unblock (installed as `aba`; no bin/ shim)
 tests/               # unit tests (fakes), guardrail tests, integration test with a sample plan
 docs/
 README.md
@@ -594,7 +646,8 @@ README.md
 - **Network stays open in the workbench.**
 - **Step and infrastructure failures are retried twice and don't use rounds.**
 - **Regression failures count against the current item.**
-- **The final pass is a synthetic item** with its own 3 rounds.
+- **The final pass is a synthetic item** with its own 3 rounds (Plan 4: the driver's check takes
+  QA's place in it).
 - **Approval is tied to the plan's content** via a hash; manual plan edits need `aba approve`.
 - **Acceptance tests are coder-proof and frozen once their item is DONE**; the reviewer checks QA's
   tests against the scenario text.

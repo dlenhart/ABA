@@ -293,6 +293,8 @@ def test_start_arguments(tmp_path):
         assert run[run.index(pinned[0]) + 1] == pinned[1]
     assert "--no-healthcheck" in run
     assert not any("docker.sock" in part for part in run)
+    assert run[run.index("--pids-limit") + 1] == "4096"
+    assert run[run.index("--memory") + 1] == "8g"
 
 
 def test_execute_arguments(tmp_path):
@@ -454,3 +456,111 @@ def test_build_failure_stops_before_services(tmp_path):
         with session:
             pass
     assert not [call for call in docker.calls if call[:2] == ["run", "-d"]]
+
+
+def test_previous_image_removed_when_tag_changes(tmp_path):
+    docker, session = session_parts(tmp_path)
+    record = tmp_path / "control" / "workbench-image"
+    record.parent.mkdir(parents=True)
+    record.write_text("aba-workbench:old000000000\n")
+    with session:
+        pass
+    assert docker.commands("image rm") == [["image", "rm", "aba-workbench:old000000000"]]
+    assert record.read_text().strip().startswith("aba-workbench:") and "old" not in record.read_text()
+
+
+def test_same_tag_is_not_removed(tmp_path):
+    docker, session = session_parts(tmp_path)
+    with session:
+        pass
+    with session:
+        pass
+    assert docker.commands("image rm") == []
+
+
+def test_image_removal_failure_is_ignored(tmp_path):
+    docker, session = session_parts(tmp_path, {"image rm": [FAILED]})
+    record = tmp_path / "control" / "workbench-image"
+    record.parent.mkdir(parents=True)
+    record.write_text("aba-workbench:old000000000\n")
+    with session:
+        pass
+    assert docker.commands("image rm")
+
+
+# --- compose stack (Plan 4) ---
+
+
+def compose_stack(tmp_path, responses=None, override=True):
+    from aba.runtime import ComposeStack
+
+    repo = tmp_path / "app"
+    repo.mkdir(exist_ok=True)
+    docker = FakeDocker(responses=dict(responses or {}))
+    override_path = tmp_path / "control" / "compose-final.override.yml" if override else None
+    return docker, ComposeStack(docker, repo, "aba-app-12345678-final", override_path), repo.resolve()
+
+
+def test_stack_arguments(tmp_path):
+    docker, stack, repo = compose_stack(tmp_path, {"compose -f": [DockerResult(0, '{"services": {}}', "", False)]})
+    stack.resolved_config()
+    assert docker.calls[0] == ["compose", "-f", str(repo / "docker-compose.yml"), "-p", "aba-app-12345678-final",
+                               "config", "--format", "json", "--no-env-resolution"]
+    stack.write_ports_reset_override(["web", "db"])
+    override = (tmp_path / "control" / "compose-final.override.yml").read_text()
+    assert '"web":\n    ports: !reset []' in override and '"db":' in override
+    stack.up(300)
+    up = docker.calls[-1]
+    assert up[up.index("-f", 2) + 1].endswith("compose-final.override.yml")
+    assert up[-6:] == ["up", "--build", "-d", "--wait", "--wait-timeout", "300"]
+
+
+def test_config_failure_is_compose_invalid(tmp_path):
+    from aba.runtime import ComposeInvalid
+
+    docker, stack, _ = compose_stack(tmp_path, {"compose -f": [DockerResult(1, "", "yaml: bad indent", False)]})
+    with pytest.raises(ComposeInvalid, match="bad indent"):
+        stack.resolved_config()
+
+
+def test_old_compose_is_unavailable(tmp_path):
+    from aba.runtime import ComposeUnavailable
+
+    docker, stack, _ = compose_stack(tmp_path, {"compose version": [DockerResult(0, "2.20.1\n", "", False)]})
+    with pytest.raises(ComposeUnavailable, match="older"):
+        stack.require_compose()
+
+
+def test_connect_and_down_disconnects(tmp_path):
+    docker, stack, _ = compose_stack(tmp_path, {
+        "compose -f": [DockerResult(0, "abc123\n", "", False)],
+        "inspect -f {{json .NetworkSettings.Networks}}": [DockerResult(0, '{"proj_default": {}, "proj_back": {}}', "", False)],
+    })
+    stack.connect("aba-app-workbench", "web")
+    assert docker.commands("network connect") == [
+        ["network", "connect", "proj_back", "aba-app-workbench"], ["network", "connect", "proj_default", "aba-app-workbench"]]
+    stack.down()
+    assert docker.commands("network disconnect") == [
+        ["network", "disconnect", "-f", "proj_back", "aba-app-workbench"],
+        ["network", "disconnect", "-f", "proj_default", "aba-app-workbench"]]
+    assert any(call[-3:] == ["down", "-v", "--remove-orphans"] for call in docker.calls)
+    label = "label=com.docker.compose.project=aba-app-12345678-final"
+    assert ["ps", "-aq", "--filter", label] in docker.calls and ["volume", "ls", "-q", "--filter", label] in docker.calls
+
+
+def test_leftover_stack_removed_by_label(tmp_path):
+    docker, stack, _ = compose_stack(tmp_path, {"ps -aq": [DockerResult(0, "c1\nc2\n", "", False)]})
+    stack.down()
+    assert ["rm", "-f", "c1", "c2"] in docker.calls
+
+
+def test_down_never_raises(tmp_path):
+    from aba.runtime import DockerUnavailable
+
+    docker, stack, _ = compose_stack(tmp_path)
+
+    def broken(arguments, timeout_seconds, stdin=None):
+        raise DockerUnavailable("Cannot connect to the Docker daemon")
+
+    docker.run = broken
+    stack.down()  # prints, doesn't raise

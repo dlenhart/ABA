@@ -14,6 +14,8 @@ items:
     description: >-
       A command-line tool, `wordcount <path>`, that prints the number of words in a text file.
       Words are separated by whitespace. A missing file is an error.
+      Also package it: a Dockerfile that installs the tool, and a docker-compose.yml with one
+      service, `wordcount`, built from that Dockerfile.
     acceptance: [S1, S2]
 scenarios:
   - id: S1

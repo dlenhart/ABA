@@ -3,6 +3,7 @@ app_kind: web
 
 services:
   - {name: postgres, version: "16"}
+package: {service: web, port: 3000}
 run:
   install: npm ci
   build: npm run build

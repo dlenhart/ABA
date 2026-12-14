@@ -49,6 +49,10 @@ $run_commands
   Do not edit `aba/`, `docs/architecture/`, `docs/product/`, `CLAUDE.md`, `.claude/`, or `.git/`.
 - Do not run git. ABA commits after checking your work.
 
+## Packaging
+
+$packaging_rules
+
 ## When you are done
 
 Your final message's first line must be exactly one of:

@@ -3,11 +3,20 @@
 import fcntl
 import hashlib
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
+from aba.plan import PLAN_PATHS, compute_plan_hash
 from aba.policy_gate import Role
 from aba.runtime import repo_identity
-from aba.verify import GIT_EXECUTION_TARGETS, INTEGRITY_TARGETS, IntegrityGuard
+from aba.verify import (
+    GIT_EXECUTION_TARGETS,
+    INTEGRITY_TARGETS,
+    IntegrityGuard,
+    IntegrityViolation,
+    UntrustedRepository,
+    find_dangerous_git_settings,
+)
 
 
 # --- control directory ---
@@ -71,6 +80,11 @@ class ControlDirectory:
     def services_env_path(self) -> Path:
         """Generated service credentials (mode 600). Never inside the repo."""
         return self.root / "services.env"
+
+    @property
+    def workbench_image_record_path(self) -> Path:
+        """The workbench image tag this repo last used, so the previous one can be removed."""
+        return self.root / "workbench-image"
 
 
 def default_control_root(repo_root: Path) -> Path:
@@ -192,6 +206,32 @@ class HardenedGit:
         pathspecs = [f":(exclude){path}" for path in excluded]
         return self._git("diff", "--no-ext-diff", "--no-textconv", commit, "HEAD", "--", ".", *pathspecs)
 
+    def commits_touching(self, paths: tuple[str, ...], limit: int = 200) -> list[str]:
+        """Commits that changed any of `paths`, newest first."""
+        output = self._git("log", f"--max-count={limit}", "--format=%H", "--", *paths)
+        return output.split()
+
+    def file_bytes_at(self, commit: str, relative_path: str) -> bytes | None:
+        self._guard.verify()
+        completed = subprocess.run(
+            [*self._base_command(), "show", f"{commit}:{relative_path}"], capture_output=True,
+        )
+        return completed.stdout if completed.returncode == 0 else None
+
+    def files_at(self, commit: str, directory: str) -> list[str]:
+        """Repo-relative paths of the files under `directory` in `commit`."""
+        return self._git("ls-tree", "-r", "--name-only", "-z", commit, "--", directory).split("\0")[:-1] or []
+
+    def diff_against(self, commit: str, paths: tuple[str, ...]) -> str:
+        """The working tree against `commit` for `paths`; untracked files there are shown whole."""
+        diff = self._git("diff", "--no-ext-diff", "--no-textconv", commit, "--", *paths)
+        untracked = self._git("ls-files", "--others", "--exclude-standard", "-z", "--", *paths).split("\0")
+        for relative_path in filter(None, untracked):
+            diff += self._git_allowing_exit_one(
+                "diff", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null", relative_path
+            )
+        return diff
+
     def discard_uncommitted_changes(self) -> None:
         """Return the tree to HEAD (ignored files kept).
 
@@ -201,22 +241,86 @@ class HardenedGit:
         self._git("reset", "-q", "--hard", "HEAD", allowed=_ALLOWED_WHILE_DISCARDING)
         self._git("clean", "-q", "-f", "-d", allowed=_ALLOWED_WHILE_DISCARDING)
 
+    def _base_command(self) -> list[str]:
+        return [
+            "git", "-C", str(self._repo_root),
+            "-c", f"core.hooksPath={self._hooks}",
+            "-c", "core.fsmonitor=false",
+            "-c", "commit.gpgsign=false",
+            "-c", "user.name=ABA",
+            "-c", "user.email=aba@localhost",
+        ]
+
+    def _git_allowing_exit_one(self, *arguments: str) -> str:
+        """For `git diff --no-index`, which exits 1 when the files differ."""
+        self._guard.verify()
+        completed = subprocess.run([*self._base_command(), *arguments], capture_output=True, text=True)
+        if completed.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(completed.returncode, completed.args, completed.stdout, completed.stderr)
+        return completed.stdout
+
     def _git(self, *arguments: str, allowed: frozenset[str] = frozenset()) -> str:
         self._guard.verify(allowed)
-        completed = subprocess.run(
-            [
-                "git", "-C", str(self._repo_root),
-                "-c", f"core.hooksPath={self._hooks}",
-                "-c", "core.fsmonitor=false",
-                "-c", "commit.gpgsign=false",
-                "-c", "user.name=ABA",
-                "-c", "user.email=aba@localhost",
-                *arguments,
-            ],
-            capture_output=True, text=True,
-        )
+        completed = subprocess.run([*self._base_command(), *arguments], capture_output=True, text=True)
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(
                 completed.returncode, completed.args, completed.stdout, completed.stderr
             )
         return completed.stdout
+
+
+# --- trusted repository (Facade) ---
+# Every ABA command that runs git on the target repo opens it through here first.
+
+@dataclass(frozen=True)
+class TrustedRepository:
+    guard: IntegrityGuard
+    git: HardenedGit
+
+
+def open_trusted_repository(repo_root: Path, control: ControlDirectory) -> TrustedRepository:
+    """Refuse a repo whose git setup could run code before any git command runs.
+
+    Git's own files must match what ABA last trusted, and the config must pass the allowlist audit.
+    """
+    control.create()
+    guard = IntegrityGuard(repo_root, trusted_store=control.trusted_snapshot_path)
+    try:
+        guard.verify_git_files_against_trusted_store()
+    except IntegrityViolation as violation:
+        raise UntrustedRepository(
+            f"git's own files changed since ABA last ran ({', '.join(violation.changed)}). "
+            f"Inspect them; if you made the change, delete {control.trusted_snapshot_path}"
+        ) from violation
+    findings = find_dangerous_git_settings(repo_root)
+    if findings:
+        raise UntrustedRepository("refusing to run git in this repo: " + "; ".join(findings))
+    return TrustedRepository(guard, HardenedGit(repo_root, control.empty_hooks_directory, guard))
+
+
+# --- approval history ---
+# Finds what the user last approved, so `aba approve` can show what changed since.
+
+class CommitFiles:
+    """The plan's files as committed in `commit` (a `PlanFiles` for `compute_plan_hash`)."""
+
+    def __init__(self, git: HardenedGit, commit: str):
+        self._git = git
+        self._commit = commit
+
+    def read(self, relative_path: str) -> bytes | None:
+        return self._git.file_bytes_at(self._commit, relative_path)
+
+    def list_under(self, directory: str) -> list[str]:
+        return self._git.files_at(self._commit, directory)
+
+
+def find_last_approved_commit(git: HardenedGit, repo_root: Path, plan_hash: str) -> str | None:
+    """The newest commit whose plan files hash to `plan_hash`, or None if history has none."""
+    for commit in git.commits_touching(PLAN_PATHS):
+        try:
+            if compute_plan_hash(repo_root, CommitFiles(git, commit)) == plan_hash:
+                return commit
+        except ValueError:  # a commit whose plan doesn't parse can't be the approved one
+            continue
+    return None

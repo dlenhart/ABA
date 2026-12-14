@@ -2,6 +2,7 @@
 backing services, and the session that starts and tears all of it down."""
 
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -177,9 +178,20 @@ class DockerClient(Protocol):
     def run(self, arguments: list[str], timeout_seconds: int, stdin: str | None = None) -> DockerResult: ...
 
 
+def minimal_docker_environment() -> dict[str, str]:
+    """Only what the docker CLI needs. Compose interpolation (`${VAR}`) then can't hand the user's
+    shell secrets to agent-written compose files; the repo's own `.env` still applies."""
+    return {name: os.environ[name] for name in _PASSED_THROUGH if name in os.environ}
+
+
 class CliDockerClient:
+    """`environment=None` means `minimal_docker_environment()`."""
+
+    def __init__(self, environment: dict[str, str] | None = None):
+        self._environment = environment
+
     def run(self, arguments: list[str], timeout_seconds: int, stdin: str | None = None) -> DockerResult:
-        environment = {name: os.environ[name] for name in _PASSED_THROUGH if name in os.environ}
+        environment = self._environment if self._environment is not None else minimal_docker_environment()
         try:
             completed = subprocess.run(
                 ["docker", *arguments], input=stdin, capture_output=True, text=True,
@@ -387,6 +399,10 @@ def _require(result: DockerResult, action: str) -> DockerResult:
 # --- docker workbench ---
 
 OUTPUT_TAIL_CHARACTERS = 4000
+# Bounds on what agent-run commands can consume: a fork bomb or a runaway build stops here
+# instead of taking Docker Desktop's VM down with it.
+WORKBENCH_PIDS_LIMIT = 4096
+WORKBENCH_MEMORY = "8g"
 QUIESCE_TIMEOUT_SECONDS = 10
 _CONTAINER_GONE = ("No such container", "is not running")
 
@@ -431,6 +447,7 @@ class DockerWorkbench:
         # user, and no health check (Docker would re-run one after every quiesce).
         arguments = ["run", "-d", "--init", "--name", self.name, "--network", self._network, "-w", WORKBENCH_REPO_MOUNT,
                      "--user", "0:0", "--no-healthcheck", "--entrypoint", "sleep",
+                     "--pids-limit", str(WORKBENCH_PIDS_LIMIT), "--memory", WORKBENCH_MEMORY,
                      *workbench_mount_arguments(self._repo_root),
                      "--mount", f"type=bind,src={self._reports},dst={REPORTS_MOUNT}"]
         for key, value in sorted(self._environment.items()):
@@ -547,12 +564,23 @@ class WorkbenchSession:
 
     def _ensure_image(self) -> str:
         recipe = image_recipe(self._repo_root)
-        if self._docker.run(["image", "inspect", recipe.tag], 60).succeeded:
-            return recipe.tag
-        build = self._docker.run(["build", "-t", recipe.tag, "-"], IMAGE_BUILD_TIMEOUT_SECONDS, stdin=recipe.dockerfile)
-        if not build.succeeded:
-            raise WorkbenchBuildFailed(f"building the workbench image failed:\n{build.stderr[-3000:]}")
+        if not self._docker.run(["image", "inspect", recipe.tag], 60).succeeded:
+            build = self._docker.run(["build", "-t", recipe.tag, "-"], IMAGE_BUILD_TIMEOUT_SECONDS, stdin=recipe.dockerfile)
+            if not build.succeeded:
+                raise WorkbenchBuildFailed(f"building the workbench image failed:\n{build.stderr[-3000:]}")
+        self._remove_previous_image(recipe.tag)
         return recipe.tag
+
+    def _remove_previous_image(self, current_tag: str) -> None:
+        """Images are ~4 GB; drop the one this repo used before. Best effort: another repo with
+        the same recipe may still use it (Docker then refuses), and a removed image only costs a
+        rebuild. Other repos' images are never touched."""
+        record = self._control.workbench_image_record_path
+        previous = record.read_text(encoding="utf-8").strip() if record.is_file() else ""
+        if previous and previous != current_tag:
+            self._docker.run(["image", "rm", previous], 120)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(current_tag + "\n", encoding="utf-8")
 
     def _tear_down(self) -> None:
         steps = []
@@ -565,3 +593,140 @@ class WorkbenchSession:
                 step()
             except Exception as error:  # teardown must not mask the run's own exception
                 print(f"aba: teardown step failed: {error}", file=sys.stderr)
+
+
+# --- compose stack ---
+# The app's own `docker-compose.yml`, run on the host's Docker by ABA (never by an agent). It is
+# validated (`aba.verify.check_compose_config`) on the resolved model before anything runs.
+
+COMPOSE_FILE = "docker-compose.yml"
+MINIMUM_COMPOSE_VERSION = (2, 24)  # `!reset`, used to strip host ports in the final pass
+
+
+class ComposeInvalid(RuntimeError):
+    """Raised when `docker compose config` can't resolve the app's compose file (the coder's to fix)."""
+
+
+class ComposeUnavailable(RuntimeError):
+    """Raised when Docker Compose is missing or too old (the user's to fix, not the coder's)."""
+
+
+def final_project_name(repo_root: Path) -> str:
+    return f"aba-{repo_identity(repo_root)}-final"
+
+
+def default_project_name(repo_root: Path) -> str:
+    """The project name plain `docker compose up` derives from the folder; `aba start` passes it
+    explicitly so a `name:` in the file can't point it at another project's containers."""
+    name = re.sub(r"[^a-z0-9_-]", "", repo_root.resolve().name.lower()).lstrip("_-")
+    if not name:
+        raise ComposeInvalid(f"can't derive a compose project name from {repo_root.name!r}")
+    return name
+
+
+class ComposeStack:
+    """One compose project for the repo's `docker-compose.yml`.
+
+    `project_name=None` lets compose name it from the folder, so `aba start` and a plain
+    `docker compose up` share one stack; the final pass uses its own project so it never touches
+    the user's. The same client (and so the same environment) resolves and runs the file, so
+    `${VAR}` interpolation can't differ between what was validated and what runs.
+    """
+
+    def __init__(self, docker: DockerClient, repo_root: Path, project_name: str | None, override_path: Path | None):
+        self._docker = docker
+        self._repo_root = repo_root.resolve()
+        self._project_name = project_name
+        self._override_path = override_path
+        self._connected: list[tuple[str, str]] = []
+
+    @property
+    def compose_file(self) -> Path:
+        return self._repo_root / COMPOSE_FILE
+
+    def require_compose(self) -> None:
+        result = self._docker.run(["compose", "version", "--short"], 30)
+        match = re.match(r"v?(\d+)\.(\d+)", result.stdout.strip())
+        if not result.succeeded or match is None:
+            raise ComposeUnavailable(f"docker compose is not available: {result.stderr.strip()[-500:]}")
+        if (int(match.group(1)), int(match.group(2))) < MINIMUM_COMPOSE_VERSION:
+            raise ComposeUnavailable(f"docker compose {result.stdout.strip()} is older than "
+                                     f"{'.'.join(map(str, MINIMUM_COMPOSE_VERSION))}")
+
+    def resolved_config(self) -> dict:
+        """The fully resolved model (includes, extends, interpolation, absolute paths), with env
+        files left as paths so they can be checked."""
+        result = self._docker.run([*self._base(with_override=False), "config", "--format", "json",
+                                   "--no-env-resolution"], 120)
+        if not result.succeeded:
+            raise ComposeInvalid(f"docker compose config failed: {result.stderr.strip()[-2000:]}")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise ComposeInvalid(f"docker compose config printed no JSON: {error}") from error
+
+    def write_ports_reset_override(self, service_names: list[str]) -> None:
+        """Publish nothing on the host: the final pass reaches the app over Docker's network, and
+        an unattended run shouldn't expose agent-written code to the user's network."""
+        if self._override_path is None:
+            raise ValueError("this stack has no override file")
+        lines = ["services:"] + [f"  {json.dumps(name)}:\n    ports: !reset []" for name in service_names]
+        self._override_path.parent.mkdir(parents=True, exist_ok=True)
+        self._override_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def up(self, timeout_seconds: int) -> DockerResult:
+        return self._docker.run([*self._base(), "up", "--build", "-d", "--wait", "--wait-timeout",
+                                 str(timeout_seconds)], timeout_seconds + 600)
+
+    def build(self, timeout_seconds: int) -> DockerResult:
+        return self._docker.run([*self._base(), "build"], timeout_seconds)
+
+    def connect(self, workbench_name: str, service: str) -> None:
+        """Attach the workbench to every network the service's container is on."""
+        container = self._docker.run([*self._base(), "ps", "-q", service], 60)
+        container_id = container.stdout.strip().splitlines()[0] if container.stdout.strip() else ""
+        if not container.succeeded or not container_id:
+            raise WorkbenchUnavailable(f"service {service} has no running container")
+        inspected = _require(self._docker.run(["inspect", "-f", "{{json .NetworkSettings.Networks}}", container_id], 30),
+                             f"inspect {service}")
+        for network in sorted(json.loads(inspected.stdout or "{}")):
+            _require(self._docker.run(["network", "connect", network, workbench_name], 30), f"connect to {network}")
+            self._connected.append((network, workbench_name))
+
+    def down(self) -> None:
+        """Disconnect the workbench and remove the stack and its volumes. Never raises."""
+        steps = [["network", "disconnect", "-f", network, workbench] for network, workbench in self._connected]
+        steps.append([*self._base(), "down", "-v", "--remove-orphans"])
+        for arguments in steps:
+            try:
+                self._docker.run(arguments, 300)
+            except Exception as error:  # teardown must not mask what happened before it
+                print(f"aba: compose teardown step failed: {error}", file=sys.stderr)
+        self._connected = []
+        if self._project_name is not None:
+            self._remove_by_project_label()
+
+    def _remove_by_project_label(self) -> None:
+        """`compose down` needs a compose file it can parse; a crashed run may have left a stack
+        whose file is now broken or gone, so anything labeled with the project goes too."""
+        label = f"label=com.docker.compose.project={self._project_name}"
+        listings = (
+            (["ps", "-aq", "--filter", label], ["rm", "-f"]),
+            (["network", "ls", "-q", "--filter", label], ["network", "rm"]),
+            (["volume", "ls", "-q", "--filter", label], ["volume", "rm", "-f"]),
+        )
+        for listing, removal in listings:
+            try:
+                found = self._docker.run(listing, 60).stdout.split()
+                if found:
+                    self._docker.run([*removal, *found], 120)
+            except Exception as error:
+                print(f"aba: compose cleanup step failed: {error}", file=sys.stderr)
+
+    def _base(self, with_override: bool = True) -> list[str]:
+        arguments = ["compose", "-f", str(self.compose_file)]
+        if with_override and self._override_path is not None and self._override_path.is_file():
+            arguments += ["-f", str(self._override_path)]
+        if self._project_name is not None:
+            arguments += ["-p", self._project_name]
+        return arguments

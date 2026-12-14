@@ -65,6 +65,29 @@
       "title": "Item",
       "type": "object"
     },
+    "Package": {
+      "additionalProperties": false,
+      "description": "Which `docker-compose.yml` service is the app, and the port it listens on inside the stack.\nThe final pass reaches the packaged app at `http://<service>:<port>` (ABA_APP_URL).",
+      "properties": {
+        "port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Port",
+          "type": "integer"
+        },
+        "service": {
+          "pattern": "^[a-z0-9][a-z0-9_-]*$",
+          "title": "Service",
+          "type": "string"
+        }
+      },
+      "required": [
+        "service",
+        "port"
+      ],
+      "title": "Package",
+      "type": "object"
+    },
     "RunCommands": {
       "additionalProperties": false,
       "description": "Shell commands run inside the workbench. Test commands must write JUnit XML to $ABA_REPORT_PATH.",
@@ -190,6 +213,17 @@
       },
       "title": "Items",
       "type": "array"
+    },
+    "package": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Package"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "run": {
       "$ref": "#/$defs/RunCommands"

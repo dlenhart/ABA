@@ -4,6 +4,8 @@ import pytest
 from aba.plan import load_plan
 from aba.policy_gate import Role
 from aba.run_state import (
+    ItemState,
+    apply_final_check,
     ItemStatus,
     MAX_ROUNDS,
     MAX_STEP_ATTEMPTS,
@@ -170,6 +172,8 @@ def test_next_step_none_when_all_done(plan):
         state = start_item(state, item_id, "c")
         for outcome in (Outcome.CODER_READY, Outcome.REVIEW_PASSED, Outcome.QA_PASSED):
             state = apply_outcome(state, item_id, outcome)
+    assert next_step(state, plan) == NextStep("final", Role.QA, is_final_check=True)
+    state = apply_final_check(state, passed=True, head="c")
     assert next_step(state, plan) is None
 
 
@@ -241,3 +245,71 @@ def test_no_decisions_section_returns_none():
 
 def test_empty_decisions_section_returns_none():
     assert extract_decisions("STATUS: READY\n## Decisions\n\n## Next\n") is None
+
+
+# --- the final item (Plan 4) ---
+
+
+def all_items_done(plan):
+    state = new_run_state(plan, "r")
+    for item_id in ("I1", "I2"):
+        state = start_item(state, item_id, "c")
+        for outcome in (Outcome.CODER_READY, Outcome.REVIEW_PASSED, Outcome.QA_PASSED):
+            state = apply_outcome(state, item_id, outcome)
+    return state
+
+
+def test_new_state_has_final_pending(plan):
+    assert new_run_state(plan, "r").items["final"] == ItemState()
+
+
+def test_final_follows_last_item(plan):
+    assert next_step(all_items_done(plan), plan) == NextStep("final", Role.QA, is_final_check=True)
+
+
+def test_final_check_pass_from_pending_is_done(plan):
+    state = apply_final_check(all_items_done(plan), passed=True, head="h")
+    assert (status(state, "final"), state.items["final"].round) == (ItemStatus.DONE, 0)
+
+
+def test_final_check_fail_starts_round_1_with_base_commit(plan):
+    state = apply_final_check(all_items_done(plan), passed=False, head="h1")
+    final = state.items["final"]
+    assert (final.status, final.round, final.base_commit) == (ItemStatus.CODING, 1, "h1")
+    assert next_step(state, plan) == NextStep("final", Role.CODER)
+    state = apply_outcome(apply_outcome(state, "final", Outcome.CODER_READY), "final", Outcome.REVIEW_PASSED)
+    assert next_step(state, plan) == NextStep("final", Role.QA, is_final_check=True)
+
+
+def test_final_round_limit_blocks(plan):
+    state = apply_final_check(all_items_done(plan), passed=False, head="h")
+    for round_number in range(1, MAX_ROUNDS + 1):
+        assert state.items["final"].round == round_number
+        state = apply_outcome(apply_outcome(state, "final", Outcome.CODER_READY), "final", Outcome.REVIEW_PASSED)
+        state = apply_final_check(state, passed=False, head="h")
+    assert (status(state, "final"), state.items["final"].blocked_reason) == (ItemStatus.BLOCKED, "round limit")
+
+
+def test_step_failure_applies_to_pending_final(plan):
+    state = all_items_done(plan)
+    for _ in range(MAX_STEP_ATTEMPTS):
+        state = apply_outcome(state, "final", Outcome.STEP_FAILED, "scanner wrote no report")
+    assert status(state, "final") is ItemStatus.BLOCKED
+    assert "scanner wrote no report" in state.items["final"].blocked_reason
+
+
+def test_unblocked_final_after_rounds_returns_to_check(plan):
+    from aba.run_state import unblock_item
+
+    state = apply_final_check(all_items_done(plan), passed=False, head="h")
+    for _ in range(MAX_ROUNDS):
+        state = apply_outcome(apply_outcome(state, "final", Outcome.CODER_READY), "final", Outcome.REVIEW_PASSED)
+        state = apply_final_check(state, passed=False, head="h")
+    state = unblock_item(state, "final", "aba/rounds/final/blocked-1/BLOCKED.md")
+    assert (status(state, "final"), state.items["final"].round) == (ItemStatus.PENDING, 0)
+    assert next_step(state, plan) == NextStep("final", Role.QA, is_final_check=True)
+
+
+def test_other_pending_items_still_refuse_outcomes(plan):
+    with pytest.raises(ValueError):
+        apply_outcome(new_run_state(plan, "r"), "I1", Outcome.STEP_FAILED)

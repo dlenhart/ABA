@@ -3,6 +3,7 @@
 Each step runs the reliability loop: context builder → LLM → policy gate → runtime → verify →
 accepted result (commit), with observability recording every call and findings fed back."""
 
+import sys
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -18,9 +19,21 @@ from aba.llm import (
     ClaudeRunner,
     ClaudeTimeout,
 )
-from aba.observability import CallLog, record_for_failed_call, record_from_result
+from aba.observability import (
+    CallLog,
+    read_round_records,
+    record_for_failed_call,
+    record_from_result,
+    render_blocked,
+    render_report,
+    summarize,
+)
 from aba.plan import (
+    FINAL_ITEM_ID,
+    Item,
     Plan,
+    Scenario,
+    final_item,
     PlanChangedSinceApproval,
     PlanInvalid,
     compute_plan_hash,
@@ -33,7 +46,7 @@ from aba.policy_gate import (
     build_permission_settings,
     write_permission_settings,
 )
-from aba.repository import ControlDirectory, HardenedGit, RunLock, default_control_root, run_lock_path
+from aba.repository import ControlDirectory, RunLock, default_control_root, open_trusted_repository, run_lock_path
 from aba.run_state import (
     ItemState,
     ItemStatus,
@@ -46,7 +59,9 @@ from aba.run_state import (
     STATE_FILE,
     StatusLineUnreadable,
     StepMarker,
+    apply_final_check,
     apply_outcome,
+    unblock_item,
     extract_decisions,
     first_line,
     new_run_state,
@@ -57,16 +72,27 @@ from aba.run_state import (
     save_run_state,
     start_item,
 )
-from aba.runtime import CliDockerClient, DockerClient, Workbench, WorkbenchSession, WorkbenchUnavailable, load_or_create_credentials
+from aba.runtime import (
+    CliDockerClient,
+    DockerClient,
+    DockerUnavailable,
+    Workbench,
+    WorkbenchSession,
+    WorkbenchUnavailable,
+    load_or_create_credentials,
+    prepare_protected_directories,
+)
+from aba.runtime import ComposeStack, final_project_name
 from aba.verify import (
+    FinalCheck,
+    FinalCheckError,
+    FinalCheckResult,
     GateResult,
-    IntegrityGuard,
     IntegrityViolation,
-    UntrustedRepository,
     check_denials,
     check_step_changes,
-    find_dangerous_git_settings,
     run_acceptance_gate,
+    run_final_check,
     run_unit_test_gate,
 )
 
@@ -75,6 +101,8 @@ ROLE_TIMEOUT_SECONDS: dict[Role, int] = {Role.CODER: 1800, Role.REVIEWER: 900, R
 ROUNDS_DIRECTORY = Path("aba/rounds")
 RUNS_DIRECTORY = Path("aba/runs")
 DECISIONS_FILE = Path("aba/decisions.md")
+BLOCKED_FILE = Path("aba/BLOCKED.md")
+REPORT_FILE = Path("aba/REPORT.md")
 DRIVER_OWNED_DIRECTORY = "aba"
 
 
@@ -84,10 +112,15 @@ class RunOutcome(StrEnum):
     ALL_ITEMS_DONE = "all_items_done"
     BLOCKED = "blocked"
     USAGE_LIMIT = "usage_limit"
+    DOCKER_UNAVAILABLE = "docker_unavailable"
 
 
 class DirtyWorkingTree(RuntimeError):
     """Raised when the repo has uncommitted changes the driver didn't make; it never discards them."""
+
+
+class UnblockRefused(RuntimeError):
+    """Raised when `aba unblock` can't apply: no run, no such item, or the item isn't blocked."""
 
 
 class _UsageLimitReached(Exception):
@@ -102,39 +135,40 @@ class Driver:
         repo_root: Path,
         control: ControlDirectory,
         runner: ClaudeRunner,
-        workbench: Workbench,
         clock: Callable[[], datetime],
         user_claude_md: Path,
         secrets: tuple[str, ...] = (),
+        final_check: FinalCheck | None = None,
     ):
-        """`secrets` are values (e.g. service passwords) that must never be written into the repo."""
+        """`secrets` are values (e.g. service passwords) that must never be written into the repo.
+        `final_check` is the final pass's check (a Strategy, so tests can script it)."""
         self._repo = repo_root.resolve()
+        if control.repo_root != self._repo:
+            raise ValueError(f"control directory belongs to {control.repo_root}, not {self._repo}")
         self._secrets = tuple(secret for secret in secrets if secret)
         self._control = control
         self._runner = runner
-        self._workbench = workbench
         self._clock = clock
         self._user_claude_md = user_claude_md
+        self._final_check = final_check
         self._plan: Plan | None = None
+        self._state: RunState | None = None
 
-    def run(self, lock_already_held: bool = False) -> RunOutcome:
-        """Run the plan. `lock_already_held` is for a caller (run_plan) that took the repo's run
-        lock before starting Docker, so a second run can't touch the first one's containers."""
-        if self._control.repo_root != self._repo:
-            raise ValueError(f"control directory belongs to {self._control.repo_root}, not {self._repo}")
-        self._control.create()
-        if lock_already_held:
-            return self._run_locked()
-        with RunLock(run_lock_path(self._repo)):
-            return self._run_locked()
+    @property
+    def plan(self) -> Plan:
+        if self._plan is None:
+            raise RuntimeError("call prepare() first")
+        return self._plan
 
-    # Setup
+    def prepare(self) -> RunOutcome | None:
+        """Everything that needs no Docker, in a safe order; the caller holds the run lock.
 
-    def _run_locked(self) -> RunOutcome:
-        self._guard = IntegrityGuard(self._repo, trusted_store=self._control.trusted_snapshot_path)
-        self._refuse_untrusted_git_setup()
-        self._git = HardenedGit(self._repo, self._control.empty_hooks_directory, self._guard)
-        # Recover before loading the plan: a cut-off step may have left a changed plan behind.
+        Checks git's trustworthiness, recovers a cut-off step (before the approval check: the step
+        may have left a changed plan behind), checks approval, and creates or reconciles state.
+        Returns an outcome when there is nothing to run (blocked or finished), else None.
+        """
+        repository = open_trusted_repository(self._repo, self._control)
+        self._guard, self._git = repository.guard, repository.git
         state = self._recover_committed_state()
         self._plan = require_approved_plan(self._repo)
         if state is None:
@@ -142,7 +176,32 @@ class Driver:
             state = self._save_and_commit(state, f"aba: start run {state.run_id}")
         else:
             state = self._reconcile_with_plan(state)
+        self._state = state
         self._log = CallLog(self._repo / RUNS_DIRECTORY / state.run_id)
+        try:
+            step = next_step(state, self._plan)
+        except RunBlocked:
+            return RunOutcome.BLOCKED
+        return RunOutcome.ALL_ITEMS_DONE if step is None else None
+
+    def run(self, workbench: Workbench, lock_already_held: bool = False) -> RunOutcome:
+        """Run the plan in `workbench`. Safe to call again after any stop: it resumes from the repo's
+        state. `lock_already_held` is for a caller (run_plan) that took the repo's run lock and
+        called `prepare` before starting Docker, so a second run can't touch its containers."""
+        if lock_already_held:
+            return self._run_locked(workbench)
+        with RunLock(run_lock_path(self._repo)):
+            return self._run_locked(workbench)
+
+    # Setup
+
+    def _run_locked(self, workbench: Workbench) -> RunOutcome:
+        self._workbench = workbench
+        if self._state is None:
+            early = self.prepare()
+            if early is not None:
+                return early
+        state = self._state
 
         while True:
             try:
@@ -152,22 +211,14 @@ class Driver:
             if step is None:
                 return RunOutcome.ALL_ITEMS_DONE
             try:
-                state = self._run_step(state, step)
+                state = self._run_final_check(state) if step.is_final_check else self._run_step(state, step)
             except _UsageLimitReached:
                 return RunOutcome.USAGE_LIMIT
-
-    def _refuse_untrusted_git_setup(self) -> None:
-        """Git's own files must match what ABA last trusted, and pass the allowlist audit."""
-        try:
-            self._guard.verify_git_files_against_trusted_store()
-        except IntegrityViolation as violation:
-            raise UntrustedRepository(
-                f"git's own files changed since ABA last ran ({', '.join(violation.changed)}). "
-                f"Inspect them; if you made the change, delete {self._control.trusted_snapshot_path}"
-            ) from violation
-        findings = find_dangerous_git_settings(self._repo)
-        if findings:
-            raise UntrustedRepository("refusing to run git in this repo: " + "; ".join(findings))
+            except DockerUnavailable as error:
+                # The step's in-progress marker stays committed: the next run resumes it as a
+                # cut-off step, saving whatever it left in the tree.
+                print(f"aba: Docker became unreachable: {error}", file=sys.stderr)
+                return RunOutcome.DOCKER_UNAVAILABLE
 
     def _recover_committed_state(self) -> RunState | None:
         """The committed state is the truth: a step lands only when its commit does.
@@ -191,12 +242,20 @@ class Driver:
         return state
 
     def _reconcile_with_plan(self, state: RunState) -> RunState:
-        plan_ids = {item.id for item in self._plan.items}
+        """Items added to the plan (and `final`, for state from before the final pass existed) start
+        pending; items dropped from it can't be reconciled."""
+        plan_ids = {item.id for item in self._plan.items} | {FINAL_ITEM_ID}
         dropped = set(state.items) - plan_ids
         if dropped:
             raise PlanInvalid(f"the approved plan no longer has items that have run state: {sorted(dropped)}")
         added = {item_id: ItemState() for item_id in plan_ids - set(state.items)}
-        return state.model_copy(update={"items": {**state.items, **added}}) if added else state
+        if not added:
+            return state
+        final = state.items.get(FINAL_ITEM_ID)
+        if final is not None and final.status is ItemStatus.DONE and set(added) - {FINAL_ITEM_ID}:
+            # New work since the final pass: it must run again over the whole app.
+            added[FINAL_ITEM_ID] = ItemState(unblock_count=final.unblock_count)
+        return state.model_copy(update={"items": {**state.items, **added}})
 
     def _refuse_if_dirty(self) -> None:
         if self._git.is_dirty():
@@ -267,6 +326,7 @@ class Driver:
                 self._append_decisions(label, decisions)
 
         state = apply_outcome(state, step.item_id, outcome, reason)
+        self._write_stop_reports(state, step.item_id, None)
         state = state.model_copy(update={"in_progress": None})
         return self._save_and_commit(state, f"aba: {label} -> {outcome}")
 
@@ -292,13 +352,13 @@ class Driver:
         prompt = build_role_prompt(
             PromptContext(
                 role=role,
-                item=self._plan.item(step.item_id),
+                item=self._item(step.item_id),
                 round=round_number,
-                scenarios=self._plan.scenarios_for(step.item_id),
+                scenarios=self._scenarios(step.item_id),
                 workbench_name=self._workbench.name,
                 prior_findings=self._prior_findings(step.item_id, round_number, role),
                 review_diff_path=review_diff_path,
-                user_guidance=None,
+                user_guidance=self._guidance(state, step.item_id),
             ),
             self._plan,
         )
@@ -399,6 +459,99 @@ class Driver:
             self._discard_step_changes()
             return Outcome.STEP_FAILED, f"workbench unavailable: {error}", None
 
+    def _guidance(self, state: RunState, item_id: str) -> str | None:
+        """What the user wrote when unblocking the item (the archived BLOCKED.md), if anything."""
+        guidance_path = state.items[item_id].guidance_path
+        if guidance_path is None or not (self._repo / guidance_path).is_file():
+            return None
+        return (self._repo / guidance_path).read_text(encoding="utf-8")
+
+    def _item(self, item_id: str) -> Item:
+        return final_item(self._plan) if item_id == FINAL_ITEM_ID else self._plan.item(item_id)
+
+    def _scenarios(self, item_id: str) -> tuple[Scenario, ...]:
+        return self._plan.scenarios if item_id == FINAL_ITEM_ID else self._plan.scenarios_for(item_id)
+
+    # The final pass
+
+    def _run_final_check(self, state: RunState) -> RunState:
+        """The driver's own check of the finished app; no agent is called. Like any step it is
+        marked in progress first, so a crash re-runs it."""
+        if self._final_check is None:
+            raise RuntimeError("the driver has no final check configured")
+        item_state = state.items[FINAL_ITEM_ID]
+        round_number = item_state.round
+        label = f"{FINAL_ITEM_ID} r{round_number} final-check"
+        state = state.model_copy(
+            update={"in_progress": StepMarker(item_id=FINAL_ITEM_ID, round=round_number, role=Role.QA)}
+        )
+        state = self._save_and_commit(state, f"aba: begin {label}")
+
+        result, failure = None, None
+        try:
+            self._workbench.ensure_running()
+            self._workbench.quiesce()
+            result = self._final_check(self._workbench, self._plan)
+        except (FinalCheckError, WorkbenchUnavailable) as error:
+            failure = f"the final check could not run: {error}"
+        quiesce_failure = self._quiesce()
+        failure = failure or quiesce_failure
+
+        if failure is None:
+            outcome = Outcome.FINAL_CHECK_PASSED if result.passed else Outcome.FINAL_CHECK_FAILED
+            outcome, failure_after, _ = self._check_after_gate(set(), outcome, "")
+            if outcome is Outcome.STEP_FAILED:
+                failure = failure_after
+        if failure is not None:
+            self._discard_step_changes()
+            self._write_final_findings(round_number, Outcome.STEP_FAILED, failure, None, item_state.step_attempts)
+            state = apply_outcome(state, FINAL_ITEM_ID, Outcome.STEP_FAILED, failure)
+            outcome = Outcome.STEP_FAILED
+        else:
+            head = self._git.head()  # before the driver writes under aba/, which git calls check
+            self._write_final_findings(round_number, outcome, _failing_sections(result), result, item_state.step_attempts)
+            state = apply_final_check(state, result.passed, head)
+        self._write_stop_reports(state, FINAL_ITEM_ID, result)
+        state = state.model_copy(update={"in_progress": None})
+        return self._save_and_commit(state, f"aba: {label} -> {outcome}")
+
+    def _write_stop_reports(self, state: RunState, item_id: str, final: FinalCheckResult | None) -> None:
+        """BLOCKED.md when this step blocked its item, REPORT.md when the run is finished; written
+        before the step's commit, so neither can be lost to a crash between them."""
+        item_state = state.items[item_id]
+        summary = summarize(self._log.records())
+        if item_state.status is ItemStatus.BLOCKED:
+            rounds = read_round_records(self._repo / ROUNDS_DIRECTORY / item_id)
+            text = render_blocked(item_id, item_state.blocked_reason or "", rounds, summary, self._repo.name)
+            self._write_repo_file(BLOCKED_FILE, text)
+        elif item_id == FINAL_ITEM_ID and item_state.status is ItemStatus.DONE and final is not None:
+            text = render_report(self._plan, state, final, self._decisions_for_report(), summary, self._repo.name)
+            self._write_repo_file(REPORT_FILE, text)
+
+    def _decisions_for_report(self) -> str:
+        path = self._repo / DECISIONS_FILE
+        if not path.is_file():
+            return ""
+        lines = path.read_text(encoding="utf-8").splitlines()[1:]  # drop the file's own title
+        return "\n".join(f"#{line}" if line.startswith("## ") else line for line in lines).strip()
+
+    def _write_final_findings(
+        self, round_number: int, outcome: Outcome, reason: str, result: FinalCheckResult | None, attempts: int,
+    ) -> None:
+        name = f"{round_number}-final-check.md"
+        if outcome is Outcome.STEP_FAILED:
+            name = f"{round_number}-final-check-failed-{attempts + 1}.md"
+        parts = [f"# {FINAL_ITEM_ID} round {round_number}: final-check -> {outcome}", ""]
+        if reason:
+            parts += [f"Reason: {reason}", ""]
+        for section, gate in (result.sections if result else ()):
+            parts += [f"## {section}: {'passed' if gate.passed else 'FAILED'}", "", gate.summary, ""]
+            if gate.details and not gate.passed:
+                parts += ["```", gate.details.strip(), "```", ""]
+        if result and result.notes:
+            parts += ["## Scan notes (not failing)", "", *[f"- {note}" for note in result.notes], ""]
+        self._write_repo_file(ROUNDS_DIRECTORY / FINAL_ITEM_ID / name, "\n".join(parts).rstrip() + "\n")
+
     def _scenarios_to_check(self, state: RunState, item_id: str) -> tuple[str, ...]:
         """The item's scenarios plus every finished item's, so regressions fail this item."""
         done_items = [done_id for done_id, done_state in state.items.items() if done_state.status is ItemStatus.DONE]
@@ -414,6 +567,7 @@ class Driver:
         if not directory.is_dir():
             return ""
         wanted = [f"{round_number - 1}-{earlier_role}.md" for earlier_role in (Role.CODER, Role.REVIEWER, Role.QA)]
+        wanted.append(f"{round_number - 1}-final-check.md")
         failed_prefix = f"{round_number}-{role}-failed-"
         paths = [directory / name for name in wanted if (directory / name).is_file()]
         paths += sorted(directory.glob(f"{failed_prefix}*.md"))
@@ -493,6 +647,11 @@ class Driver:
         return state
 
 
+def _failing_sections(result: FinalCheckResult) -> str:
+    failing = [section for section, gate in result.sections if not gate.passed]
+    return "failed: " + ", ".join(failing) if failing else ""
+
+
 def _safe_first_line(result: ClaudeResult | None) -> str | None:
     if result is None:
         return None
@@ -514,18 +673,72 @@ def run_plan(
 ) -> RunOutcome:
     """Run an approved plan for real: the one entry point that wires every stage together.
 
-    The plan is checked before Docker is touched, so an unapproved plan fails in a second.
+    The plan and run state are checked before Docker is touched, so an unapproved plan or a
+    blocked run fails in a second.
     """
     repo = repo_root.resolve()
-    plan = require_approved_plan(repo)
     control = ControlDirectory(default_control_root(repo), repo).create()
     # The lock comes before any Docker call: a second run must not replace the first's containers.
+    docker = docker or CliDockerClient()
+    stack = ComposeStack(docker, repo, final_project_name(repo), control.root / "compose-final.override.yml")
     with RunLock(run_lock_path(repo)):
         credentials = load_or_create_credentials(control.services_env_path, repo)
-        with WorkbenchSession(docker or CliDockerClient(), plan, repo, control) as workbench:
-            driver = Driver(
-                repo, control, runner or CliClaudeRunner(), workbench, clock,
-                user_claude_md or Path.home() / ".claude" / "CLAUDE.md",
-                secrets=tuple(credentials.values()),
-            )
-            return driver.run(lock_already_held=True)
+        driver = Driver(
+            repo, control, runner or CliClaudeRunner(), clock,
+            user_claude_md or Path.home() / ".claude" / "CLAUDE.md",
+            secrets=tuple(credentials.values()),
+            final_check=lambda workbench, plan: run_final_check(workbench, plan, stack),
+        )
+        # The workbench overlays these read-only; created before the driver's integrity baseline
+        # so their appearance isn't mistaken for tampering.
+        prepare_protected_directories(repo)
+        # Recovery, approval, and a blocked or finished run are all settled before Docker starts.
+        early = driver.prepare()
+        if early is not None:
+            return early
+        with WorkbenchSession(docker, driver.plan, repo, control) as workbench:
+            return driver.run(workbench, lock_already_held=True)
+
+
+def unblock(repo_root: Path, item_id: str) -> RunState:
+    """The user's go-ahead after a block (`aba unblock`): archive the item's rounds and BLOCKED.md,
+    give the item a fresh 3 rounds, and commit, including the user's guidance in BLOCKED.md.
+
+    Nothing else may be uncommitted: the user commits their own fixes, so ABA never sweeps up work
+    it wasn't asked to."""
+    repo = repo_root.resolve()
+    control = ControlDirectory(default_control_root(repo), repo).create()
+    with RunLock(run_lock_path(repo)):
+        repository = open_trusted_repository(repo, control)
+        git, guard = repository.git, repository.guard
+        committed = git.file_at_head(STATE_FILE.as_posix())
+        if committed is None:
+            raise UnblockRefused(f"{repo} has no ABA run to unblock")
+        state = RunState.model_validate_json(committed)
+        if state.in_progress is not None:
+            raise UnblockRefused("a step was cut off mid-run; run `aba run` to resume it first")
+        if item_id not in state.items:
+            raise UnblockRefused(f"there is no item {item_id!r} (items: {', '.join(state.items)})")
+        if state.items[item_id].status is not ItemStatus.BLOCKED:
+            raise UnblockRefused(f"item {item_id} is {state.items[item_id].status}, not blocked")
+        others = [path for path in git.changed_files() if path != BLOCKED_FILE.as_posix()]
+        if others:
+            raise DirtyWorkingTree("commit your changes before unblocking (only aba/BLOCKED.md may be "
+                                   "uncommitted): " + ", ".join(others[:10]))
+
+        rounds = repo / ROUNDS_DIRECTORY / item_id
+        archive = rounds / f"blocked-{state.items[item_id].unblock_count + 1}"
+        archive.mkdir(parents=True, exist_ok=True)
+        for path in sorted(rounds.iterdir()):
+            if path.is_file():
+                path.rename(archive / path.name)
+        guidance_path = None
+        if (repo / BLOCKED_FILE).is_file():
+            (repo / BLOCKED_FILE).rename(archive / BLOCKED_FILE.name)
+            guidance_path = (archive / BLOCKED_FILE.name).relative_to(repo).as_posix()
+        state = unblock_item(state, item_id, guidance_path)
+        save_run_state(repo, state)
+        guard.verify(allowed=frozenset({DRIVER_OWNED_DIRECTORY}))
+        guard.accept_current()
+        git.commit_all(f"aba: unblock {item_id}")
+        return state

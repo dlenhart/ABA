@@ -1,0 +1,21 @@
+schema_version: 1
+app_kind: web
+services: []
+package: {service: web, port: 8000}
+run:
+  install: python3 -m venv .venv && .venv/bin/pip install -q pytest
+  build: "true"
+  start: .venv/bin/python app.py
+  stop: kill "$(cat /tmp/hello_web.pid)"
+  unit_tests: .venv/bin/python -m pytest -q tests/unit --junitxml=$ABA_REPORT_PATH
+  acceptance_tests: .venv/bin/python -m pytest -q tests/acceptance --junitxml=$ABA_REPORT_PATH
+items:
+  - id: I1
+    title: Greet
+    description: GET / answers "hello, world".
+    acceptance: [S1]
+scenarios:
+  - id: S1
+    description: The app greets
+    steps: [Open the app]
+    expected: It says hello, world
