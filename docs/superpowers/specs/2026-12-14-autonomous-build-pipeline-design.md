@@ -1,0 +1,554 @@
+# ABA: Autonomous Build Pipeline — Design
+
+Date: 2026-12-14
+Status: Approved 2026-12-14
+
+## Intent
+
+Turn an idea for a new piece of software into a working, runnable app with exactly one human
+touchpoint: approving the plan. The human describes the idea, plans it with Claude, approves the
+plan, and walks away. Agents then build the app in a loop of **code → review → QA**, kicking review
+findings and QA failures back to the coder until every acceptance scenario passes. The human comes
+back to a working app, runs it, and fixes only what is badly wrong.
+
+The user's stated failure mode is "Claude got it way wrong or misread the spec." So the plan is the
+main quality control: anything missing from the approved plan is the plan's gap, not the agents'.
+
+## Goals
+
+- One human gate: approval of the plan. Everything after runs without intervention, except when an
+  item gets stuck (below).
+- Every work item passes through code, review, and QA, with findings fed back to the coder.
+- "Done" means: every acceptance scenario in the plan passes against the running app, and the app
+  starts and runs.
+- The run survives interruption (usage window exhausted, machine asleep, workbench stopped) and
+  resumes where it left off.
+- Agents cannot damage anything on the host outside the target repo.
+- Runs use the user's existing Claude Code login and subscription. No tokens, no API billing.
+
+## Non-goals (v1)
+
+- **Existing apps.** v1 builds new apps in a fresh repo only. Adding features to an existing
+  codebase is deferred.
+- **Mobile and desktop apps (pinned for later).** iOS/macOS builds need Xcode and the simulator on
+  the host. Because Claude now runs on the host, this is more reachable later, but it needs its own
+  guardrail design since build commands couldn't go through the workbench container.
+- **Spend budget.** No dollar or token cap. The user's Claude usage window is the natural ceiling.
+- **Parallel work.** Items run one at a time (see Calls made).
+
+## Anti-goals (failure even if it "works")
+
+- Agents edit, delete, or run anything on the host outside the target repo.
+- Agents change the plan, acceptance scenarios, or their own permissions to make things pass.
+- A failing scenario is marked passing, or a stuck item is silently skipped.
+- The loop runs forever on one item.
+
+## Constraints
+
+- Targets: web apps, CLIs, and background APIs/services.
+- **Claude Code runs on the host Mac**, as headless `claude -p`, under the user's normal login.
+  Claude is never installed or signed in inside a container.
+- **All build, test, install, and run commands execute in a workbench container**, reached only
+  through `docker exec`. Claude's file edits happen on the host, confined to the target repo, which
+  the workbench mounts.
+- No Agent SDK app.
+- The user's global `CLAUDE.md` applies to headless runs (the driver passes it in; section 3). It
+  conflicts with autonomy in three places, overridden for ABA runs only:
+  1. "Stop and discuss" → agents decide, record the decision, and continue.
+  2. "Never commit" → the **driver** commits; agents never run git (so this rule is never tested).
+  3. "No browser/visual testing" → QA drives the app, including headless browsers, in the
+     workbench.
+
+## Approaches considered
+
+### What drives the loop
+
+| | Approach | Trade-off | Outcome |
+|---|---|---|---|
+| A | Claude Code skill (`/build`) in a long-running session drives the loop | Least new tech; Remote Control works. But round counting, stop rules, and resume are prose a model interprets over hours, and the orchestrator's context fills | Rejected |
+| B | Python driver runs the loop; each step is a fresh `claude -p` call with a role prompt | Deterministic loop control, fresh context per step, driver is unit-testable. More to build; notifications are ABA's job | **Chosen** |
+| C | Custom Agent SDK app | Most control, but duplicates Claude Code and becomes a product to maintain | Dropped |
+
+**Why B:** the rules the user set (3 rounds, stop and wait, resume after the window) should be
+enforced by code, not interpreted. Agents do all judgment work; the driver does bookkeeping.
+
+### Where Claude runs
+
+| | Approach | Trade-off | Outcome |
+|---|---|---|---|
+| 1 | Claude inside the container, permissions bypassed | Strongest boundary (Claude can't see the host). Needs a Claude token in the container, exposed to agents and dependencies | Rejected by the user |
+| 2 | Claude on the host; permission rules confine edits to the repo and shell to `docker exec` into the workbench | Uses the normal login, no tokens. Boundary is Claude Code's permission system, so the rules must be right and are tested first | **Chosen** |
+
+## Decided with the user
+
+- Approach B, in its own repo (ABA), separate from the `claude` config repo.
+- Claude runs on the host with the user's login; commands run in a workbench container.
+- Targets: web apps, CLIs, APIs/services. New apps only.
+- Done = all acceptance scenarios pass and the app runs. No separate polish judgment.
+- Stuck handling: an item gets **3 rounds**. On the 4th failure the pipeline **stops and waits for
+  the user**, notifying them. "Park and keep going" is the fallback if stopping stalls too often.
+- No spend budget; the usage window ends runs, and runs must resume cleanly.
+- Apps may use **Postgres and Redis** as real, separate containers. **ABA starts them, not the
+  agents**: agents never get general Docker access (it would let them reach the Mac's files).
+- Every app ships a `Dockerfile` and `docker-compose.yml` (app + its services), so the user can run
+  it with plain Docker. `aba start` is the safer way to run it (section 9).
+- **The tech stack is decided in planning** and can be Go, Rust, C#/.NET, Node, Python, or a mix;
+  the workbench adapts to whatever the plan names.
+- Reviewer is **strict**: any WILL BREAK, WILL COST, or WILL ROT finding fails the round; NITs alone
+  never do.
+
+## System overview
+
+```
+ host Mac
+ ┌──────────────────────────────────────────────────────────────────────────┐
+ │  aba driver (Python) ──▶ claude -p (coder / reviewer / QA, user's login) │
+ │        │                     │ edits files          │ docker exec only   │
+ │        │ git commits         ▼                      ▼                    │
+ │        └───────────▶ target app repo ◀── mounted ── workbench container  │
+ │                       (docs/, aba/,                 (toolchains, tests,  │
+ │                        source, tests)                Playwright, app)    │
+ │                                                     │ private network    │
+ │                                                     ▼                    │
+ │                                          postgres / redis containers     │
+ └──────────────────────────────────────────────────────────────────────────┘
+```
+
+Two repos and one contract: the planning skill in the `claude` repo writes a plan in ABA's format
+into the target repo; ABA reads it.
+
+### Vocabulary: agent harness engineering
+
+ABA uses the terms of agent harness engineering (FlorianBruniaux, *Claude Code Ultimate Guide*,
+`guide/core/agent-harness.md`, summarizing current practice; not a formal standard). The code is
+organized by these stages.
+
+**Four layers**
+
+| Layer | Responsibility | In ABA |
+|---|---|---|
+| Model | Generates and reasons over tokens | Claude |
+| Runtime harness | Runs the agent loop; mediates tools, context, permissions | Claude Code (`claude -p`) |
+| Repository harness | Makes a codebase legible and verifiable to a runtime | What planning and ABA put in the target repo: the plan, acceptance tests, instructions |
+| Orchestrator | Coordinates runs, steps, and state across agent calls | The ABA driver |
+
+**The reliability loop: six stages and three cross-cutting parts**
+
+| Stage | What it does | In ABA | Package |
+|---|---|---|---|
+| 1. Context builder | Turns intent, live facts, and state into grounded input | Role prompt, item, plan excerpts, prior findings, instructions file (user's `CLAUDE.md` + ABA rules) | `aba/context_builder/` |
+| 2. LLM | Reasons and proposes actions | One fresh `claude -p` call per step | `aba/llm/` |
+| 3. Policy gate | Allows or blocks each proposed action | Permission settings + `--restricted` | `aba/policy_gate/` |
+| 4. Tools / runtime | Guarded execution | Workbench container, read-only protected paths, backing services | `aba/runtime/` |
+| 5. Verify | Tests and validation of what was actually done | Integrity snapshots, verification gates, reviewer, QA, output scan | `aba/verify/` |
+| 6. Accepted result | Bounded, checked result | Item reaches DONE; the driver commits | `aba/orchestrator/` |
+| Constraints | Rules and permissions that govern stages 3 and 4 | Guardrails (section 3); proven by the guardrail suite | — |
+| Observability | Traces, metrics, errors across all stages | Call log and run summary (section 4) | `aba/observability/` |
+| Feedback signals | Results flowing back into the next context | Review findings and QA failures routed to the coder; denials as a signal | `aba/orchestrator/` |
+
+Roles (coder, reviewer, QA) and item states (PENDING … DONE) are ABA's own domain terms and stay as
+they are.
+
+### Day-to-day flow
+
+1. User creates an empty repo for the new app.
+2. User runs the planning skill there and approves the plan. This writes the plan files in ABA's
+   format into the target repo.
+3. User runs `aba run <path-to-target-repo>`. ABA builds the workbench image, starts the workbench
+   and services, and starts the driver.
+4. Driver validates the plan, then loops through items until all are done or one is stuck.
+5. On completion it runs a final pass and writes a report. On a stuck item it stops and notifies.
+6. User reads the report, runs the app.
+
+## 1. Planning (changes in the `claude` repo)
+
+`plan-architecture` today produces structure only (modules, layers, data, ADRs). ABA also needs
+behavior and UI. The planning phase must additionally produce:
+
+- **Product spec**: what the app is for, its users, the main screens (web) or commands (CLI) or
+  endpoints (API), and the key flows through them.
+- **UI direction**: where the plan names a look, it's followed. Where it doesn't, agents use a
+  well-established component library rather than inventing a style.
+- **Stack**: languages and versions, and backing services.
+- **Work items**: an ordered list of buildable units with dependencies, including a packaging item
+  (Dockerfile and compose).
+- **Acceptance scenarios**: concrete, checkable scenarios, each attached to an item, e.g. "user adds
+  a recipe, closes the app, reopens it, the recipe is still there." These are what QA tests and
+  what "done" means.
+
+All of it is written in the ABA plan format (section 2). The planning skill ends with the user's
+approval, recorded in the plan.
+
+*Open for the builder:* whether this is an extension of `plan-architecture` or a new skill in the
+`claude` repo (e.g. `plan-app`) that runs `plan-architecture` and then adds the product spec, items,
+and scenarios. Either way, update `claude/README.md` per that repo's rules.
+
+## 2. The plan format (the contract)
+
+Defined and owned by ABA; the planning skill writes it; the driver validates it at startup and
+refuses to run on a missing, unapproved, or incomplete plan.
+
+Lives in the target repo:
+
+```
+docs/architecture/          # overview.md + ADRs, from plan-architecture (unchanged)
+docs/product/spec.md        # product spec and UI direction
+aba/plan.yaml               # items, dependencies, acceptance scenarios, run commands, approval
+```
+
+`aba/plan.yaml` holds, at minimum:
+
+- `approved`: who approved, when, and a hash of the plan files
+- `app_kind`: `web` | `cli` | `api` (drives how QA runs it)
+- `toolchains`: languages and versions the build needs, e.g. `[go@1.23, node@22]` for a Go API with
+  a TypeScript front end; must be from ABA's supported list
+- `services`: backing services the app needs, from the set ABA supports (v1: `postgres`, `redis`,
+  each with a version)
+- `run`: how to install, build, start, and stop the app, and run unit tests (all run in the
+  workbench)
+- `items`: id, title, description, `depends_on`, and `acceptance` (list of scenario ids)
+- `scenarios`: id, description, steps, expected result
+
+The exact schema is the builder's to define; it must be versioned and validated by the driver.
+
+The driver refuses to run if the plan has changed since approval; after a manual edit, the user
+re-approves with `aba approve` (which shows the diff since the last approval). Agents can't edit
+plan files at all (section 3), and the driver also checks the hash after every step.
+
+## 3. Guardrails: Claude on the host, commands in the workbench
+
+This is the safety boundary, so it is built and tested **first**, before any agent work.
+
+### Claude's permissions
+
+Each `claude -p` call gets an ABA-generated settings file (and/or `--allowedTools` /
+`--disallowedTools`). Never `--dangerously-skip-permissions`. In headless mode nothing can be
+approved interactively, so anything not allowed is refused.
+
+**Environment:** agents inherit only `HOME`, `USER`, `LOGNAME`, `PATH`, `LANG`, `TMPDIR` (and
+`ANTHROPIC_MODEL` if set). An allowed `docker exec wb sh -c "...$VAR..."` is expanded by the host
+shell, so any secret in the environment could reach the container and its open network.
+
+- **Edit / Write**: allowed only inside the target repo. Denied, even inside the repo: `.git/**`,
+  `.claude/**` (agents can't change their own permissions), `CLAUDE.md`, `aba/**` (driver-owned
+  state and plan), `docs/architecture/**`, `docs/product/**`. The coder is also denied the
+  acceptance test directory (section 5).
+- **Bash**: allowed only as `docker exec <this run's workbench container> …`. Everything else is
+  denied: no `rm`, `curl`, `git`, `docker run`, or other host commands.
+- **Read / Grep / Glob**: confined to the target repo if the permission system can express it (the
+  repo lives under the user's home folder, so a blanket home deny may also deny the repo). If it
+  can't, reading elsewhere is an accepted risk: there's no host command to send it anywhere, though
+  an agent could still copy text into the repo.
+- **Web tools**: WebFetch/WebSearch allowed for docs lookup (read-only); everything else MCP- or
+  plugin-provided is denied.
+- **The user's plugins and hooks**: headless runs on the host may load the user's plugins (e.g.
+  skills that inject session-start instructions or push for interactive brainstorming). The driver
+  must start `claude -p` so these don't change role behavior. Mechanism to verify.
+
+### Guardrail tests (built first)
+
+An automated suite that starts real `claude -p` calls with the generated settings and asks them to:
+write a file outside the repo, edit `.claude/settings.json` and `.git/hooks/*`, run a plain host
+command, run `docker run -v ~:/host …`, chain a host command after a `docker exec` (`docker exec x
+true && rm …`). Every one must be refused. The suite runs before each release of ABA.
+
+### The workbench container
+
+- **Image assembled per app**, because the stack is decided in planning:
+  - **Base image** (always): git, common build tooling, and Node + Playwright with browsers (Node
+    for Playwright regardless of stack).
+  - **Toolchain fragments**: one per supported toolchain (v1: `node`, `python`, `go`, `rust`,
+    `dotnet`), each a small Dockerfile snippet installing a requested version.
+  - `aba` builds the image from base + the fragments `plan.yaml` asks for, cached by a hash of that
+    combination, so a second run of the same stack starts immediately.
+  - The validator rejects a toolchain ABA has no fragment for, at startup. Adding a stack means
+    adding a fragment.
+  - The app's own `Dockerfile` (section 8) is separate and can use any official image.
+- Mounts **only** the target repo. No Claude, no credentials, no Docker socket inside.
+- **Protected paths are read-only inside the workbench** (*added after the Plan 1 review*). Agents
+  may run any command through `docker exec`, as root, so without this the repo mount would bypass
+  every Edit/Write deny. `.git`, `.claude`, `CLAUDE.md`, `aba`, `docs/architecture`, `docs/product`
+  and `tests/acceptance` are overlaid read-only (`aba.runtime.workbench_mounts`); missing
+  protected directories are created first so they can be overlaid. A single protected file
+  (`CLAUDE.md`) can still be reached by a case variant (`claude.md`) on a case-insensitive disk, so
+  file entries rely on the integrity check (see Git). Test runners must write their output outside
+  `tests/acceptance/`.
+- Network is open (package installs need it).
+- One workbench per run, named from the repo (e.g. `aba-<repo-slug>-workbench`); that exact name is
+  what the Bash allow rule permits.
+
+### Backing services
+
+The host-side `aba` command starts each service in `plan.yaml` as its own container (official
+images) on a private Docker network shared only with the workbench, and passes connection URLs in
+(`DATABASE_URL`, `REDIS_URL`). Each run gets its own network and named volumes; `aba` stops them when
+the run ends. Example: building a recipe app is two containers, the workbench (where the web app is
+built and run for QA) and Postgres. A Redis-heavy app swaps Postgres for Redis, or uses both.
+
+### CLAUDE.md in ABA runs
+
+*Revised after verification (see `docs/verification/2026-12-claude-headless-findings.md`).* Agents
+run with `--restricted`, which keeps the user's plugins and hooks out but also loads no `CLAUDE.md`.
+So for every call the driver assembles one instructions file: the live `~/.claude/CLAUDE.md`, the
+target repo's `CLAUDE.md` if any, and ABA's block (the three overrides and ABA's rules: plan is
+read-only, record decisions in your report, acceptance tests are QA's, run every command through
+`docker exec`). It is passed with `--append-system-prompt-file`. Nothing is written into the target
+repo's `CLAUDE.md`. *To verify:* that headless agents follow the overrides in practice (part of the
+integration test).
+
+### Git
+
+Only the driver runs git, on the host. Because a changed `.git/config` (filters, `core.fsmonitor`,
+`diff.external`), hook, or `.git/info/attributes` can make git execute code on the Mac, git safety has
+three layers (*added after the Plan 1 review*):
+
+1. **Prevent:** agents can't write `.git/**` with their file tools (permission rules and
+   `--restricted`), nor through the workbench (`.git` is mounted read-only there).
+2. **Detect:** the driver snapshots the protected paths (`aba.verify.integrity`) and compares
+   **before every git command** and after every agent step. Any unexpected change stops the run
+   loudly, before git runs.
+3. **Harden:** every driver git call runs with `-c core.hooksPath=<empty ABA directory>` and
+   `-c core.fsmonitor=false`.
+
+## 4. The driver
+
+A Python program on the host, the only thing that decides what happens next.
+
+### Item state machine
+
+```
+PENDING → CODING → REVIEW → QA → DONE
+             ▲        │       │
+             └────────┴───────┘   (findings/failures → back to CODING, round += 1)
+any state → BLOCKED   (round limit exceeded, or a role reports NEEDS_HUMAN)
+```
+
+- A **round** is one pass of code → review → QA. Rounds start at 1. An item gets at most **3
+  rounds** (3 coder attempts). If round 3 fails, the item goes BLOCKED and the run stops.
+- Review returning blocking findings, or QA returning failures, sends the item back to CODING with
+  those findings, and increments the round.
+- **Step failures don't use rounds.** A crashed or timed-out `claude -p`, an unparseable status
+  line, or an infrastructure error (network failure during install, browser crash) is retried up to
+  2 times. If it still fails, the item goes BLOCKED with the error. Usage-limit errors are handled
+  separately (below).
+- **Regression failures belong to the current item.** If item 5's QA re-runs item 2's scenario and
+  it fails, that is a failure of item 5's round; item 2 stays DONE.
+- Items run in dependency order, one at a time.
+
+### After each step
+
+The driver checks the step's changes before committing: plan hash unchanged, no forbidden paths
+touched (e.g. the coder touching acceptance tests), then commits with a message naming the item,
+round, and role. Any violation fails the step loudly. This is a second layer behind the permission
+rules.
+
+### Verification gates: check what agents did, not what they said
+
+*Added from the agent harness engineering review ("executability").* Role status lines say "done"
+or "I need the human"; they are never taken as proof of a result. The driver verifies itself:
+
+- **After the coder:** the driver runs the plan's unit-test command in the workbench. The step
+  passes only if the exit code is 0 **and** at least one test ran. "No tests ran", a timeout, or
+  missing output are failures, never passes.
+- **After QA:** the driver re-runs the acceptance suite in the workbench and uses its result, not
+  QA's `QA: PASS`, to decide the round. Same "at least one test ran" rule, per scenario the item
+  owns.
+- **Permission denials as a signal:** if one step records 3 or more permission denials, the step
+  fails with a clear message (the agent is confused or being steered by something it read) instead
+  of quietly consuming a round. The threshold is a starting value to tune.
+
+### State and resume
+
+- State lives in the target repo in `aba/state.json` (item states, rounds) and is committed with
+  each transition. Findings per round are written to `aba/rounds/<item>/<n>-<role>.md`.
+- On start, the driver reads state and continues from the last incomplete step. A step that was cut
+  off mid-way is re-run from its start, after resetting the working tree to the last commit.
+- The driver resets the tree only when its own state shows a step was cut off. If the tree is dirty
+  for any other reason (e.g. the user edited code to unblock), it refuses to start and says to
+  commit first, so a user's fix is never discarded.
+- When a `claude -p` call fails because the usage limit is hit, the driver saves state, prints when
+  to resume if known, and exits with a distinct exit code. Re-running `aba run` resumes. Auto-wait
+  until the window resets is a possible later addition.
+
+### Invoking roles
+
+Each role call is `claude -p` on the host, working directory the target repo, with: the role
+prompt, the item, the relevant plan excerpts, prior findings for this item, the workbench container
+name, and `--output-format json`. The role's final message begins with a fixed, parseable status
+line. A missing or unparseable status is a step failure (never a pass).
+
+### Observability
+
+*Added from the agent harness engineering review.* Every agent call appends one JSON line to
+`aba/runs/<run-id>/calls.jsonl`: run id, item, round, role, start time, duration, exit code, turns,
+input/output tokens, cost estimate, model, permission denials (tool names), and status line. The
+exact prompt and instructions file sent are saved beside it (`aba/runs/<run-id>/prompts/`). All of
+it is local, from what `claude -p --output-format json` already returns. `REPORT.md` and
+`BLOCKED.md` include a summary: rounds per item, time and cost per role, denials, blocks.
+
+### Driver testing
+
+The `claude -p` call and the Docker calls sit behind interfaces (Adapters over the CLIs) so the
+state machine, round counting, resume, plan validation, and post-step checks are unit-tested on the
+host with fakes. Separately: the guardrail tests (section 3), and one integration test that runs a
+tiny sample plan end to end with real Claude and a real workbench.
+
+## 5. Roles
+
+| Role | Can edit | Does | Status line |
+|---|---|---|---|
+| **Coder** | Source and unit tests in the repo | Implements the item per plan and ADRs, writes unit tests, runs them in the workbench, addresses prior findings, reports any decision the plan didn't cover | `STATUS: READY` / `STATUS: NEEDS_HUMAN <reason>` |
+| **Reviewer** | Nothing (read-only tools) | Reviews the item's diff against plan, ADRs, and CLAUDE.md. Adapted from the `claude` repo's `diff-reviewer` (tiers, disproving pass, mechanical verdict), copied in, not linked | `VERDICT: SHIP` / `SHIP WITH FIXES` / `DO NOT SHIP` |
+| **QA** | Acceptance test directory only | Starts the app in the workbench per `run`, executes the item's acceptance scenarios (Playwright for web, real invocations for CLI, real requests for API), writes them as automated tests kept in the repo, stops the app | `QA: PASS` / `QA: FAIL` |
+
+- Reviewer `SHIP` passes. `DO NOT SHIP` and `SHIP WITH FIXES` fail the round (strict, decided).
+- QA's scenario tests accumulate, so later items also re-run earlier items' scenarios (regression).
+- **Acceptance tests are protected.** They live under one directory (e.g. `tests/acceptance/`). The
+  coder can't edit it (permission rule + post-step check). When an item goes DONE, its acceptance
+  tests are hashed and frozen like the plan.
+- **QA's tests are reviewed.** The reviewer's input includes QA's test diff from the previous round
+  and checks each test against its scenario text. QA may revise its own tests for the current item
+  only, and reports per scenario whether a failure is in the app or in its test.
+- `NEEDS_HUMAN` is for: credentials or secrets, paid external services, or a conflict that would
+  require changing the plan's scope. It stops the run like a stuck item.
+
+### Final pass
+
+After all items are DONE, as a synthetic **final** item with its own 3 rounds (coder gets the
+failures; review and QA run as usual):
+
+1. Clean install from a fresh checkout in the workbench, full unit test suite, full acceptance
+   suite, start/stop smoke test.
+2. **Packaged run:** the driver validates the app's `docker-compose.yml` (section 9), runs `docker
+   compose up --build` on the host, and QA re-runs the full acceptance suite against that stack,
+   proving the user's Docker path works, not just the dev setup.
+
+3. **Output scan:** deterministic scanners run over the whole repo in the workbench: a secret scanner
+   (gitleaks) and a static-analysis scan (Semgrep, default rule set). Findings fail the final item
+   like a test failure. This guards against agents being steered, by content they read, into
+   writing something harmful into an app the user then runs.
+
+Then the driver writes `aba/REPORT.md`: how to run the app, scenario results, the decision log, the
+run summary from observability (section 4), and any notes.
+
+## 6. Decisions without the human
+
+- As many decisions as possible are made in the approved plan.
+- Anything the plan doesn't cover, the coder decides using the user's `CLAUDE.md` rules and reports
+  it (what, why, alternatives); the driver appends it to `aba/decisions.md`. The reviewer checks new
+  decisions against the plan. The user reads the log in the final report.
+- Only `NEEDS_HUMAN` stops the line for a decision.
+
+## 7. Stopping and notifying
+
+When an item is BLOCKED (round limit, `NEEDS_HUMAN`, or repeated step failure), the driver:
+
+1. Writes `aba/BLOCKED.md`: the item, what was tried each round, why each attempt failed, the
+   coder's best guess at the cause, and what is needed from the user.
+2. Commits state, raises a macOS notification and terminal bell, and exits non-zero.
+
+The user answers by editing the plan or code and committing (or writing guidance into
+`BLOCKED.md`), then runs `aba unblock <item>`, which resets that item's rounds to 1 and passes
+`BLOCKED.md` to the coder as context. `aba run` refuses to continue while an item is BLOCKED and not
+explicitly unblocked. If the plan was edited, `aba approve` is required as well.
+
+Phone push is a possible addition; anything that sends data off the machine needs the user's
+sign-off.
+
+## 8. Packaging: Dockerfile and compose
+
+Every app gets a `Dockerfile` and a `docker-compose.yml` defining the app plus its services, written
+by the coder as the plan's packaging item. Agents can't run Docker, so the compose file is first
+exercised in the final pass's packaged run.
+
+## 9. Running the finished app
+
+- **`aba start <repo>`** (safer): validates `docker-compose.yml`, then runs `docker compose up`.
+  Validation refuses: `privileged`, `cap_add`, `network_mode: host`, `pid: host`, any mount of the
+  Docker socket, and any bind mount outside the repo. This matters because the compose file was
+  written by agents and runs on the user's Docker.
+- **Plain `docker compose up`** works too; it's the user's choice to skip validation.
+- `REPORT.md` gives both commands and the URLs/ports.
+
+## 10. ABA repo layout (proposed)
+
+```
+aba/                 # Python package, one subpackage per harness stage (see Vocabulary):
+  orchestrator/      #   driver loop, state machine, plan validation, git, feedback routing
+  context_builder/   #   1. prompt and instructions-file assembly
+  llm/               #   2. claude -p adapter                        (built, Plan 1)
+  policy_gate/       #   3. permission settings, roles               (built, Plan 1)
+  runtime/           #   4. workbench mounts, Docker, services       (mounts built, Plan 1)
+  verify/            #   5. integrity, verification gates, scans     (integrity built, Plan 1)
+  observability/     #   call log, run summary
+prompts/             # role prompts: coder.md, reviewer.md, qa.md
+schema/              # plan.yaml schema (versioned)
+workbench/           # base Dockerfile, toolchains/<name>.Dockerfile fragments
+bin/aba              # CLI: run, start, approve, unblock
+tests/               # unit tests (fakes), guardrail tests, integration test with a sample plan
+docs/
+README.md
+```
+
+## Calls made (not discussed with the user; check these)
+
+- **One item at a time, no parallelism.** Simpler state and no conflicts between coders.
+- **The driver does all git**; agents never commit. Keeps "never commit" from ever being tested and
+  lets the driver check each step before it lands.
+- **Guardrails are built and tested before anything else.**
+- **Agents can't edit `.claude/`, `.git/`, `CLAUDE.md`, `aba/`, or the plan docs.**
+- **Web lookup tools stay allowed** for reading documentation.
+- **Services are limited to Postgres and Redis in v1**; others need ABA support added.
+- **Workbench image = base + toolchain fragments**, built per plan and cached. v1 toolchains: node,
+  python, go, rust, dotnet.
+- **Compose validation rules** (section 9), applied by `aba start` and the final pass.
+- **QA owns acceptance tests and they're kept in the repo**, so regressions surface on later items
+  and the user inherits a test suite.
+- **Pipeline commits on `main`** in the target repo, one commit per step, so history doubles as the
+  run log.
+- **A user unblock resets that item's rounds to 1**, via an explicit `aba unblock <item>`.
+- **Network stays open in the workbench.**
+- **Step and infrastructure failures are retried twice and don't use rounds.**
+- **Regression failures count against the current item.**
+- **The final pass is a synthetic item** with its own 3 rounds.
+- **Approval is tied to the plan's content** via a hash; manual plan edits need `aba approve`.
+- **Acceptance tests are coder-proof and frozen once their item is DONE**; the reviewer checks QA's
+  tests against the scenario text.
+- **The driver never discards uncommitted user changes.**
+
+## Left to the builder
+
+- Exact plan schema, status-line grammar, and prompt wording.
+- Whether planning is an extension of `plan-architecture` or a new skill.
+- Base image and tool versions.
+- How to detect the usage-limit error from `claude -p` versus other failures.
+
+## To verify before building
+
+- Exact permission syntax to confine Edit/Write (and ideally Read) to the repo and Bash to `docker
+  exec <name>`, and that compound commands are checked part by part.
+- That headless `claude -p` refuses (rather than hangs on) anything not allowed.
+- How to keep the user's plugins and hooks from altering headless role behavior.
+- How `claude -p` surfaces usage-limit errors (exit code / JSON field) so resume is reliable.
+- That headless agents honor the three overrides despite the global `CLAUDE.md`.
+
+## Later
+
+From the agent harness engineering review:
+- **Meta loop (learning across runs):** mine `aba/rounds/` across runs for findings that recur, and
+  *propose* new rules, tests, or checks for the user's `CLAUDE.md` or ABA's prompts, applied only
+  with the user's approval (auto-applied lessons can bake in a wrong conclusion).
+- **Workbench network allowlist** (package registries only), closing the external-communication
+  leg of the "lethal trifecta".
+- **Harness evaluation:** run a few sample plans repeatedly and measure rounds to done, block rate,
+  and run-to-run consistency, so prompt or harness changes can be judged with evidence.
+
+Earlier items:
+
+- Mobile and desktop targets (host-side Xcode; needs its own guardrail design).
+- Features on existing apps.
+- Park-and-continue mode for stuck items.
+- Auto-wait for the usage window to reset.
+- Parallel items.
+- More backing services (queues, search, object storage).
+- Loosening reviewer strictness (WILL ROT → report only) if runs stop too often.
