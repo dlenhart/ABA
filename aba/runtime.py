@@ -213,7 +213,8 @@ def _text(value: str | bytes | None) -> str:
 # --- image recipe ---
 PLAYWRIGHT_VERSION = "1.66.0"
 BASE_IMAGE = f"mcr.microsoft.com/playwright:v{PLAYWRIGHT_VERSION}-noble"
-WORKBENCH_DIRECTORY = Path(__file__).parents[1] / "workbench"
+# Inside the package, so a non-editable install (`uv tool install`) carries it.
+WORKBENCH_DIRECTORY = Path(__file__).parent / "workbench"
 IMAGE_REPOSITORY = "aba-workbench"
 
 

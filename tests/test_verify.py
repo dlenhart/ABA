@@ -1,5 +1,6 @@
 import os
 import pytest
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from aba.runtime import CommandResult
 from aba.verify import (
     ABSENT,
     DENIAL_THRESHOLD,
+    SCENARIO_TAG_HINT,
     INTEGRITY_TARGETS,
     IntegrityGuard,
     IntegrityViolation,
@@ -16,7 +18,9 @@ from aba.verify import (
     UNIT_REPORT,
     changed_paths,
     check_denials,
+    check_plan_files,
     check_step_changes,
+    describe_approval,
     find_dangerous_git_settings,
     parse_junit,
     run_acceptance_gate,
@@ -24,7 +28,9 @@ from aba.verify import (
     take_snapshot,
 )
 from tests.fakes import FakeWorkbench, junit, passing
-from tests.helpers import copy_valid_plan_repo, make_committed_repo, plant_filter, run_git
+from tests.helpers import (
+    approve_plan, copy_valid_plan_repo, edit_plan, make_checkable_repo, make_committed_repo, plant_filter, run_git,
+)
 
 
 # --- gates ---
@@ -96,6 +102,18 @@ def test_acceptance_gate_requires_every_scenario(plan):
     result = run_acceptance_gate(FakeWorkbench(scripted=[passing(junit(("[S1] adds", "passed")))]), plan, ("S1", "S2"))
     assert not result.passed
     assert "no test for scenario S2" in result.details
+
+
+def test_missing_scenario_feedback_says_how_to_tag_a_test(plan):
+    untagged = junit(("[S1] adds", "passed"), ("test_persists", "passed"))
+    result = run_acceptance_gate(FakeWorkbench(scripted=[passing(untagged)]), plan, ("S1", "S2"))
+    assert result.details.splitlines() == ["no test for scenario S2", SCENARIO_TAG_HINT]
+    assert '@pytest.mark.parametrize("scenario", ["S1"])' in SCENARIO_TAG_HINT
+
+
+def test_passing_gate_has_no_tag_hint(plan):
+    report = junit(("[S1] adds", "passed"), ("[S2] persists", "passed"))
+    assert SCENARIO_TAG_HINT not in run_acceptance_gate(FakeWorkbench(scripted=[passing(report)]), plan, ("S1", "S2")).details
 
 
 def test_acceptance_gate_fails_on_skipped_scenario(plan):
@@ -824,3 +842,117 @@ def test_compose_unavailable_is_final_check_error(tmp_path):
     docker.responses["compose version"] = [_DockerResult(1, "", "docker: 'compose' is not a docker command", False)]
     with pytest.raises(FinalCheckError):
         run_packaged_check(workbench, plan, stack)
+
+
+# --- plan check ---
+
+def _findings(repo: Path) -> str:
+    return "\n".join(check_plan_files(repo))
+
+
+def test_check_passes_a_complete_plan(tmp_path):
+    assert check_plan_files(make_checkable_repo(tmp_path / "repo")) == []
+
+
+def test_check_reports_every_problem_at_once(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "docs/product/spec.md").unlink()
+    (repo / "tests/acceptance/playwright.config.ts").unlink()
+    edit_plan(repo, lambda d: d["run"].update(unit_tests="npx vitest run"))
+    findings = _findings(repo)
+    assert "docs/product/spec.md is missing or empty" in findings
+    assert "tests/acceptance/ has no runner configuration" in findings
+    assert "run.unit_tests must write JUnit XML to $ABA_REPORT_PATH" in findings
+
+
+def test_check_reports_an_invalid_plan_and_still_checks_files(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    edit_plan(repo, lambda d: d["items"][0].update(acceptance=["S9"]))
+    (repo / "docs/architecture/overview.md").write_text("  \n")
+    findings = _findings(repo)
+    assert "aba/plan.yaml:" in findings and "unknown scenario 'S9'" in findings
+    assert "docs/architecture/overview.md is missing or empty" in findings
+
+
+def test_check_requires_a_git_repository(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    shutil.rmtree(repo / ".git")
+    assert "is not a git repository: run git init" in _findings(repo)
+
+
+def test_check_refuses_a_workbench_dockerfile_with_from(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "aba/workbench.Dockerfile").write_text("FROM alpine\n")
+    assert "found FROM" in _findings(repo)
+
+
+def test_check_flags_unfilled_placeholders(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    config = repo / "tests/acceptance/playwright.config.ts"
+    config.write_text(config.read_text() + "// command: '{{START_COMMAND}}'\n")
+    assert "tests/acceptance/playwright.config.ts still has an unfilled {{placeholder}}" in _findings(repo)
+
+
+def test_check_ignores_files_in_item_folders(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "tests/acceptance/I1").mkdir()
+    (repo / "tests/acceptance/I1/notes.md").write_text("{{not a template}}")
+    assert check_plan_files(repo) == []
+
+
+def test_check_requires_app_url_for_web_but_not_cli(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "tests/acceptance/playwright.config.ts").write_text("const report = process.env.ABA_REPORT_PATH;\n")
+    assert "must test ABA_APP_URL when it is set" in _findings(repo)
+
+    def make_cli(document):
+        document.update(app_kind="cli")
+        document.pop("package")
+    edit_plan(repo, make_cli)
+    assert check_plan_files(repo) == []
+
+
+def test_check_accepts_report_path_in_the_runner_config(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    assert "ABA_REPORT_PATH" not in load_plan(repo).run.acceptance_tests
+    assert check_plan_files(repo) == []
+    (repo / "tests/acceptance/playwright.config.ts").write_text("const appUrl = process.env.ABA_APP_URL;\n")
+    assert "run.acceptance_tests must write JUnit XML to $ABA_REPORT_PATH" in _findings(repo)
+
+
+def test_check_requires_the_acceptance_command_to_use_the_acceptance_folder(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    edit_plan(repo, lambda d: d["run"].update(acceptance_tests="npx playwright test"))
+    assert "run.acceptance_tests must run the tests under tests/acceptance/" in _findings(repo)
+
+
+def test_describe_approval_states(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    assert describe_approval(repo) == "Not approved yet."
+    approve_plan(repo)
+    assert describe_approval(repo).startswith("Approved by tester at ")
+    (repo / "docs/product/spec.md").write_text("# Changed\n")
+    assert describe_approval(repo).startswith("Changed since tester approved it at ")
+
+
+def test_check_ignores_variables_named_only_in_comments(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "tests/acceptance/playwright.config.ts").write_text(
+        "// uses ABA_APP_URL and writes ABA_REPORT_PATH\nexport default {};\n"
+    )
+    findings = _findings(repo)
+    assert "must test ABA_APP_URL" in findings
+    assert "run.acceptance_tests must write JUnit XML to $ABA_REPORT_PATH" in findings
+
+
+def test_check_requires_junitxml_in_a_pytest_acceptance_command(tmp_path):
+    repo = make_checkable_repo(tmp_path / "repo")
+    (repo / "tests/acceptance/playwright.config.ts").unlink()
+    (repo / "tests/acceptance/conftest.py").write_text('"""Run with --junitxml=$ABA_REPORT_PATH"""\nREPORT = "ABA_REPORT_PATH"\n')
+
+    def make_cli(document):
+        document.update(app_kind="cli")
+        document.pop("package")
+        document["run"]["acceptance_tests"] = "pytest tests/acceptance"
+    edit_plan(repo, make_cli)
+    assert "run.acceptance_tests must write JUnit XML to $ABA_REPORT_PATH" in _findings(repo)

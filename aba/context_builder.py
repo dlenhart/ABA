@@ -53,11 +53,12 @@ def build_instructions_file(user_claude_md: Path, repo_root: Path, destination: 
 
 
 # --- prompts ---
-# Fills each role's prompt template (`prompts/<role>.md`) for one step.
+# Fills each role's prompt template (`aba/prompts/<role>.md`) for one step.
 #
 # Templates use `string.Template`; a literal dollar sign in a template must be written `$$`.
 
-PROMPTS_DIRECTORY = Path(__file__).parents[1] / "prompts"
+# Inside the package, so a non-editable install (`uv tool install`) carries them.
+PROMPTS_DIRECTORY = Path(__file__).parent / "prompts"
 NONE_TEXT = "(none)"
 
 

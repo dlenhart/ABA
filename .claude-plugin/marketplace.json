@@ -1,0 +1,11 @@
+{
+  "name": "aba",
+  "owner": { "name": "ABA" },
+  "plugins": [
+    {
+      "name": "aba",
+      "source": "./",
+      "description": "Plan an app with Claude, approve the plan, and ABA builds it with Claude Code agents in a code, review, QA loop."
+    }
+  ]
+}

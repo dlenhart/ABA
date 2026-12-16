@@ -13,8 +13,10 @@ from typing import Protocol, TextIO
 
 from aba.orchestrator import DirtyWorkingTree, RunOutcome, UnblockRefused, run_plan, unblock
 from aba.plan import (
+    HASHED_DOCUMENT_DIRECTORIES,
     PLAN_FILE,
     PLAN_PATHS,
+    WORKBENCH_DOCKERFILE,
     PlanChangedSinceApproval,
     PlanInvalid,
     PlanNotApproved,
@@ -22,6 +24,7 @@ from aba.plan import (
     load_plan,
     stamp_approval,
 )
+from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY
 from aba.repository import (
     ControlDirectory,
     RunAlreadyActive,
@@ -44,7 +47,9 @@ from aba.runtime import (
     WorkbenchBuildFailed,
     WorkbenchDockerfileInvalid,
 )
-from aba.verify import UntrustedRepository, check_compose_config
+from aba.verify import (
+    UntrustedRepository, acceptance_runner_files, check_compose_config, check_plan_files, describe_approval,
+)
 
 
 EXIT_DONE = 0
@@ -115,7 +120,9 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
         if arguments.command == "start":
             return _start(repo)
         if arguments.command == "approve":
-            return _approve(repo, arguments.yes, arguments.by)
+            return _approve(repo, arguments.yes, arguments.by, arguments.commit)
+        if arguments.command == "check":
+            return _check(repo)
         return _unblock(repo, arguments.item)
     except KNOWN_REFUSALS as refusal:
         print(f"aba: {refusal}", file=sys.stderr)
@@ -129,10 +136,14 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("repo", help="the app's repo")
     start = commands.add_parser("start", help=f"check {COMPOSE_FILE}, then run docker compose up")
     start.add_argument("repo")
+    check = commands.add_parser("check", help="check the plan files before approving (read-only)")
+    check.add_argument("repo")
     approve = commands.add_parser("approve", help="show what changed in the plan and record your approval")
     approve.add_argument("repo")
     approve.add_argument("--yes", action="store_true", help="approve without asking")
     approve.add_argument("--by", help="who approves (default: your user name)")
+    approve.add_argument("--commit", action="store_true",
+                         help="commit the planning files and the approval in one commit")
     unblock_command = commands.add_parser("unblock", help="give a blocked item a fresh 3 rounds")
     unblock_command.add_argument("repo")
     unblock_command.add_argument("item")
@@ -210,14 +221,35 @@ def run_in_foreground(arguments: list[str], environment: dict[str, str]) -> int:
         return 130
 
 
-def _approve(repo: Path, yes: bool, by: str | None, is_terminal: Callable[[], bool] = sys.stdin.isatty,
-             ask: Callable[[str], str] = input) -> int:
+def _check(repo: Path) -> int:
+    """Read-only, so no lock: it may run while a build is going, and it never changes the repo."""
+    findings = check_plan_files(repo)
+    if findings:
+        print(f"aba check: {len(findings)} problem(s) in {repo}:", file=sys.stderr)
+        for finding in findings:
+            print(f"  - {finding}", file=sys.stderr)
+        return EXIT_ERROR
+    status = describe_approval(repo)
+    print(f"The plan passes every check. {status}")
+    if not status.startswith("Approved"):
+        print(f"Next: commit, then `aba approve {repo}`.")
+    return EXIT_DONE
+
+
+def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = False,
+             is_terminal: Callable[[], bool] = sys.stdin.isatty, ask: Callable[[str], str] = input) -> int:
     control = ControlDirectory(default_control_root(repo), repo).create()
     with RunLock(run_lock_path(repo)):
-        git = open_trusted_repository(repo, control).git
+        trusted = open_trusted_repository(repo, control)
+        git = trusted.git
         plan = load_plan(repo)  # refuses an invalid plan before showing anything
+        if is_commit_requested:
+            _refuse_changes_outside_planning_files(git.changed_files())
         if plan.approved is not None and plan.approved.plan_hash == compute_plan_hash(repo):
             print(f"The plan is already approved (by {plan.approved.by} at {plan.approved.at}); nothing changed.")
+            if is_commit_requested and git.is_dirty():
+                git.commit_all(f"Approve plan (by {plan.approved.by})")
+                print(f"Committed. Run `aba run {repo}`.")
             return EXIT_DONE
         commit = find_last_approved_commit(git, repo, plan.approved.plan_hash) if plan.approved else None
         if commit is not None:
@@ -234,8 +266,36 @@ def _approve(repo: Path, yes: bool, by: str | None, is_terminal: Callable[[], bo
                 print("Not approved.")
                 return EXIT_ERROR
         approval = stamp_approval(repo, by or getpass.getuser(), datetime.now(timezone.utc))
+        if is_commit_requested:
+            trusted.guard.accept_current()  # the stamp is ABA's own write
+            git.commit_all(f"Approve plan (by {approval.by})")
+            print(f"Approved by {approval.by} and committed. Run `aba run {repo}`.")
+            return EXIT_DONE
     print(f"Approved by {approval.by}. Commit it, then run `aba run {repo}`.")
     return EXIT_DONE
+
+
+# Planning writes these; `--commit` commits them and refuses anything else, so nothing unrelated is
+# swept into the approval commit (and `aba run`, which needs a clean tree, isn't left blocked).
+PLANNING_FILES: frozenset[str] = frozenset({PLAN_FILE.as_posix(), WORKBENCH_DOCKERFILE.as_posix(), ".gitignore"})
+
+
+def _is_planning_file(relative_path: str) -> bool:
+    if relative_path in PLANNING_FILES:
+        return True
+    if any(relative_path.startswith(f"{directory.as_posix()}/") for directory in HASHED_DOCUMENT_DIRECTORIES):
+        return True
+    # The acceptance runner configuration: files directly in tests/acceptance/, not item folders.
+    return relative_path.rpartition("/")[0] == ACCEPTANCE_TEST_DIRECTORY
+
+
+def _refuse_changes_outside_planning_files(changed: list[str]) -> None:
+    others = [path for path in changed if not _is_planning_file(path)]
+    if others:
+        raise DirtyWorkingTree(
+            "only planning files can be committed with --commit; commit, remove, or .gitignore these first: "
+            + ", ".join(others[:10])
+        )
 
 
 def _plan_files_text(repo: Path) -> str:
@@ -245,6 +305,10 @@ def _plan_files_text(repo: Path) -> str:
         files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else ([path] if path.is_file() else [])
         for file in files:
             parts.append(f"=== {file.relative_to(repo)} ===\n{file.read_text(encoding='utf-8', errors='replace')}")
+    # Not part of the approval hash (agents are kept out of it at run time), but it decides how the
+    # app is started and tested, so the user sees it before approving.
+    for name, text in acceptance_runner_files(repo).items():
+        parts.append(f"=== {ACCEPTANCE_TEST_DIRECTORY}/{name} (runner configuration) ===\n{text}")
     return "\n".join(parts) if parts else f"(no {PLAN_FILE})"
 
 

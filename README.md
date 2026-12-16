@@ -1,6 +1,7 @@
 # App Builder Automation (ABA)
 
-ABA turns an approved app plan into a working web app, API, CLI, or service. After you approve the
+ABA turns an approved app plan into a working web app, API, CLI, or service. You plan the app with
+Claude using the `/aba:plan` skill (ABA is also a Claude Code plugin). After you approve the
 plan, a Python driver runs Claude Code agents in a code → review → QA loop until every acceptance
 scenario passes. Claude runs on your Mac under your normal login. Every build, test, and run command
 goes through `docker exec` into a per-app workbench container, and permission rules confine the
@@ -10,15 +11,168 @@ agents to the app's repo.
 - Headless Claude Code findings the guardrails rely on: [docs/verification/2026-12-claude-headless-findings.md](docs/verification/2026-12-claude-headless-findings.md)
 
 Status: under construction. Done: plan 1 (guardrails), plan 2 (orchestrator core), plan 3
-(workbench, services, role prompts), plan 4 (final pass, reports, the `aba` command). Next: plan 5
-(the planning skill that writes the plan).
+(workbench, services, role prompts), plan 4 (final pass, reports, the `aba` command), plan 5 (the
+plugin, `/aba:plan`, `aba check`). Next: `/aba:unblock`, an install script, security fixes, then an
+open-source release (MIT, macOS only for now).
 
-## Using it
+## Building an app, step by step
+
+### 1. One-time setup
+
+Install [uv](https://docs.astral.sh/uv/) (`brew install uv`) and Docker Desktop (with Compose 2.24 or
+newer), and sign in to Claude Code. Then, from this folder:
 
 ```
-uv tool install --editable .     # once: puts `aba` on your PATH (or use `uv run aba ...` here)
+uv sync
+uv tool install --editable .     # puts `aba` on your PATH; `--editable` picks up changes to ABA
+```
 
-aba approve <repo>               # show what changed in the plan since you last approved it, and approve
+Then add the plugin, which gives Claude Code the `/aba:plan` skill. In Claude Code, from this folder:
+
+```
+/plugin marketplace add ./
+/plugin install aba@aba
+```
+
+To try a change to the skills without reinstalling, start Claude with `claude --plugin-dir <this folder>`.
+If `/aba:plan` finds `aba` missing or too old, it tells you the command that installs it.
+
+### 2. Make an empty repo for the app
+
+```
+mkdir ~/code/recipes && cd ~/code/recipes && git init
+```
+
+ABA builds new apps only, and commits to this repo's current branch after every step.
+
+### 3. Plan it with `/aba:plan`
+
+Start Claude Code in the app's repo and type `/aba:plan` (optionally followed by your idea). It:
+
+1. Interviews you about the product, one question at a time, and writes `docs/product/spec.md`.
+2. Compares two or three architectures, stops for your choice, and writes `docs/architecture/`.
+3. Breaks the app into work items with acceptance scenarios, and shows them to you.
+4. Writes `aba/plan.yaml`, `aba/workbench.Dockerfile` if the stack needs one, and the acceptance
+   runner's configuration in `tests/acceptance/` (from the skill's templates).
+5. Runs `aba check .` and fixes what it reports until the plan passes.
+6. Hands over with one choice: type `approve` to approve the plan and start the build right there,
+   or use the terminal (steps 4 and 5). Only the word `approve` counts; a plain "yes" doesn't.
+7. After `approve`, runs `aba approve . --commit` and starts `aba run .` in the background of the
+   session, then tells you how it ended (and helps with a block). Close the session and the build
+   stops; `aba run .` resumes it.
+
+The rest of this section is the contract the skill writes to. You can also write the files by hand
+and run `aba check .`: `tests/fixtures/plans/word_count/` is a complete small example (a Python
+CLI), and `tests/fixtures/apps/hello_web/` shows a web app's acceptance test and packaging.
+
+| File | What it holds |
+|---|---|
+| `aba/plan.yaml` | What to build and how to prove it. Schema: `schema/plan.schema.json` |
+| `docs/product/spec.md` | What the app is for, its users, screens or commands, key flows, UI direction |
+| `docs/architecture/overview.md` | Stack, modules, layers, patterns (ADRs alongside, optional) |
+| `aba/workbench.Dockerfile` | Optional: tools the app needs beyond ABA's base image (which has Node, Playwright's browsers, Python 3, git, build tools, Postgres/Redis clients). No `FROM`; only `RUN`, `COPY --from=…`, `ADD`, `ARG`, `ENV`, `WORKDIR`, `LABEL` |
+| `tests/acceptance/` config | The acceptance runner's configuration (e.g. `playwright.config.ts` or a `conftest.py`), so agents can't change how tests run |
+
+A minimal `aba/plan.yaml`:
+
+```yaml
+schema_version: 1
+app_kind: web                      # web | api | cli
+services:                          # optional; ABA starts them and sets DATABASE_URL / REDIS_URL
+  - {name: postgres, version: "16"}
+package: {service: web, port: 3000}   # web/api only: the docker-compose.yml service and its port
+run:                               # all run in the workbench, from the repo root
+  install: npm ci
+  build: npm run build
+  start: npm start
+  stop: npm run stop
+  unit_tests: npx vitest run --reporter=junit --outputFile=$ABA_REPORT_PATH
+  acceptance_tests: npx playwright test -c tests/acceptance   # the config writes the JUnit report
+items:                             # built in dependency order, one at a time
+  - id: I1
+    title: Add recipes
+    description: A user can add a recipe with a title and ingredients. Sets up the project, the Dockerfile, and docker-compose.yml. The final pass tests the packaging with Docker; QA doesn't, so this item's scenarios cover only the feature.
+    acceptance: [S1]
+  - id: I2
+    title: Recipes persist
+    description: Recipes survive a restart.
+    depends_on: [I1]
+    acceptance: [S2]
+scenarios:                         # what "done" means; QA turns each into an automated test
+  - id: S1
+    description: Adding a recipe shows it in the list
+    steps: [Open the app, Add a recipe titled Soup]
+    expected: Soup appears in the list
+  - id: S2
+    description: Recipes survive a restart
+    steps: [Add a recipe titled Soup, Restart the app]
+    expected: Soup is still in the list
+```
+
+The rules ABA enforces, so the plan has to fit them:
+
+- **Test reports.** `unit_tests` and `acceptance_tests` must write JUnit XML to `$ABA_REPORT_PATH`.
+  ABA runs them itself and reads the report; at least one test must run.
+- **Acceptance tests** live in `tests/acceptance/<item id>/`, and each test's name contains its
+  scenario id in brackets (`[S1] adds a recipe`). The acceptance command starts and stops the app
+  itself (e.g. Playwright's `webServer`), and when `ABA_APP_URL` is set it must test that URL and
+  start nothing (that's how the final pass tests the packaged app).
+- **Packaging.** Every app ships a `Dockerfile` (ending with a non-root `USER`) and a
+  `docker-compose.yml`; put that work in an item whose scenarios QA can test without Docker (QA has
+  none; the final pass tests the packaging).
+- **Web apps** pin `@playwright/test` to the version in ABA's image (`1.66.0`); the agents are told
+  the version, so the plan only has to add the dependency.
+- **IDs** start with a letter (letters, digits, `-`, `_`); `final` is reserved; every scenario
+  belongs to exactly one item.
+
+### 4. Approve (if you didn't type `approve` in Claude)
+
+```
+aba approve . --commit           # shows the whole plan the first time; answer y; commits it
+```
+
+Without `--commit`, `aba approve` only stamps the plan, and you commit the planning files and the
+stamp yourself. `--commit` refuses if anything other than planning files is uncommitted.
+
+Approval covers `aba/plan.yaml`, `aba/workbench.Dockerfile`, `docs/product/`, and
+`docs/architecture/`. Change any of them later and `aba run` refuses until you `aba approve` again
+(it shows what changed since the last approval).
+
+### 5. Run it, and walk away
+
+```
+aba run .
+```
+
+ABA builds the workbench image (several minutes the first time), starts the services, then works
+through the items: coder → reviewer → QA per item, up to 3 rounds each, committing after every
+step. You get a notification and a terminal bell when it stops. `aba run .` again always resumes
+where it left off (after a usage-limit stop, a crash, a closed laptop).
+
+| It stopped with | What to do |
+|---|---|
+| `Done` (exit 0) | Read `aba/REPORT.md`, then step 6 |
+| `Blocked` (exit 2) | Read `aba/BLOCKED.md`. Fix code and commit, edit the plan (then `aba approve .`), or write guidance under "Your guidance" in `BLOCKED.md`. Then `aba unblock . <item>` and `aba run .` |
+| Usage limit (exit 3) | Run `aba run .` again once your Claude usage resets |
+| Docker unreachable (exit 4) | Start Docker Desktop, `aba run .` |
+| A one-line refusal (exit 1) | Do what it says (commit your changes, approve the plan, ...) |
+
+While it runs, `git log --oneline` shows each step, `aba/rounds/<item>/` holds every review and test
+result, and `aba/decisions.md` lists what the agents decided that the plan didn't.
+
+### 6. Run the app
+
+```
+aba start .                      # checks docker-compose.yml, then docker compose up --build
+```
+
+`aba/REPORT.md` gives the URL. Plain `docker compose up --build` works too, without the check.
+
+## Commands
+
+```
+aba check <repo>                 # check the plan files before approving (read-only)
+aba approve <repo> [--commit]    # show what changed in the plan since you last approved it, and approve
 aba run <repo>                   # build it (run it again to resume after any stop)
 aba unblock <repo> <item>        # after a block: give the item a fresh 3 rounds
 aba start <repo>                 # check docker-compose.yml, then docker compose up --build
@@ -28,9 +182,16 @@ aba start <repo>                 # check docker-compose.yml, then docker compose
 limit stopped it, `4` when Docker wasn't reachable, and `1` for anything else (an unapproved plan, a
 dirty tree, ...). It rings the terminal bell and shows a macOS notification whenever a run stops.
 
+- **Check.** `aba check` lists every problem with the planning files at once: the plan itself (the
+  same loader `aba run` uses), the workbench Dockerfile, the product spec and architecture
+  overview, and the acceptance runner configuration (present, placeholders filled, writes JUnit to
+  `$ABA_REPORT_PATH`, honors `ABA_APP_URL`). It exits `0` when the plan is ready and says whether
+  it's approved, `1` with problems.
 - **Approve.** `aba approve` finds the last commit whose plan matches the recorded approval, prints
   the diff since (or the whole plan the first time), asks, and re-stamps `approved:` in
-  `aba/plan.yaml` without touching the rest of the file. It doesn't commit: you commit, then run.
+  `aba/plan.yaml` without touching the rest of the file. It doesn't commit unless you pass
+  `--commit`, which commits the planning files and the stamp together (and refuses when any other
+  file is uncommitted).
 - **Blocked.** ABA writes `aba/BLOCKED.md`: what was tried each round and why it failed, the coder's
   last account, and what's needed from you. Fix and commit, or write guidance under "Your guidance"
   (no need to commit that), then `aba unblock`. The item's round files and `BLOCKED.md` move to
@@ -80,16 +241,20 @@ One module per agent harness stage (see the Vocabulary section of the design):
 | `aba/plan.py` | Orchestrator | Plan model, loading, approval fingerprint and stamping |
 | `aba/run_state.py` | Orchestrator | Run state, item transitions, agents' status lines |
 | `aba/repository.py` | Orchestrator | Control directory, run lock, hardened git, approval history |
-| `aba/context_builder.py` | 1. Context builder | Instructions file (your `CLAUDE.md` + project `CLAUDE.md` + ABA rules), role prompts from `prompts/` |
+| `aba/context_builder.py` | 1. Context builder | Instructions file (your `CLAUDE.md` + project `CLAUDE.md` + ABA rules), role prompts from `aba/prompts/` |
 | `aba/llm.py` | 2. LLM | `claude -p` adapter |
 | `aba/policy_gate.py` | 3. Policy gate | Roles and permission settings |
 | `aba/runtime.py` | 4. Runtime | Workbench port, read-only mounts, Docker client, image recipe, services, compose stack |
 | `aba/verify.py` | 5. Verify | Integrity snapshots and guard, git config audit, step checks, JUnit parsing, verification gates, compose allowlist, output scan, final check |
 | `aba/observability.py` | Observability | Call log, run summary, `BLOCKED.md` and `REPORT.md` text |
 
-Tests mirror the modules (`tests/test_<module>.py`), with shared fakes in `tests/fakes.py` and repo
-helpers in `tests/helpers.py`. `prompts/` holds the role prompts; `workbench/` the workbench
-Dockerfiles. `schema/plan.schema.json` is generated from the plan model: `uv run python -m aba.plan`.
+The plugin sits beside the package: `.claude-plugin/` holds `plugin.json` and a `marketplace.json`
+that lists this repo itself, and `skills/plan/` is `/aba:plan` (`SKILL.md`, `architecture.md`, the
+architecture method adapted from the `plan-architecture` skill, and `templates/`).
+
+Tests mirror the modules (`tests/test_<module>.py`; the plugin's in `tests/test_plugin.py`), with shared fakes in `tests/fakes.py` and repo
+helpers in `tests/helpers.py`. `aba/prompts/` holds the role prompts and `aba/workbench/` the workbench
+Dockerfile, inside the package so a non-editable install carries them. `schema/plan.schema.json` is generated from the plan model: `uv run python -m aba.plan`.
 
 ## Where a run's files go
 
@@ -112,19 +277,11 @@ about `.git`; a run refuses to start if git's own files changed since). The run 
 `.git/aba-run.lock`. If you resume a run that was cut off, your uncommitted changes are saved with
 `git stash`, never deleted.
 
-## Prerequisites
+## Working on ABA itself
 
-- [uv](https://docs.astral.sh/uv/) (`brew install uv`); it installs the pinned Python 3.12 for the project
-- Docker Desktop, running, with Docker Compose 2.24 or newer
-- Claude Code, logged in
+Same prerequisites as step 1 above; `uv sync` installs the pinned Python 3.12 and the test tools.
 
-## Set up
-
-```
-uv sync
-```
-
-## Run the tests
+### Run the tests
 
 ```
 uv run pytest                                   # unit and integration tests; opt-in suites are skipped

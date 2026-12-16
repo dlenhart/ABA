@@ -9,7 +9,7 @@ import aba.cli as cli
 from aba.orchestrator import DirtyWorkingTree, RunOutcome
 from aba.plan import PlanNotApproved, load_plan, require_approved_plan
 from aba.runtime import DockerResult, DockerUnavailable
-from tests.helpers import approve_plan, copy_valid_plan_repo, run_git
+from tests.helpers import approve_plan, copy_valid_plan_repo, make_checkable_repo, run_git
 
 
 class RecordingNotifier:
@@ -253,3 +253,75 @@ def test_unblock_refusal_is_one_line(repo, monkeypatch, capsys):
     monkeypatch.setattr(cli, "unblock", dirty)
     assert cli.main(["unblock", str(repo), "I1"]) == 1
     assert capsys.readouterr().err == "aba: commit your changes before unblocking\n"
+
+
+# --- check ---
+
+
+def test_check_exit_codes_and_output(tmp_path, capsys):
+    repo = make_checkable_repo(tmp_path / "ready").resolve()
+    assert cli.main(["check", str(repo)]) == 0
+    output = capsys.readouterr().out
+    assert "The plan passes every check. Not approved yet." in output
+    assert f"Next: commit, then `aba approve {repo}`." in output
+
+    (repo / "docs/product/spec.md").unlink()
+    (repo / "tests/acceptance/playwright.config.ts").unlink()
+    assert cli.main(["check", str(repo)]) == 1
+    error = capsys.readouterr().err
+    assert error.startswith(f"aba check: 2 problem(s) in {repo}:\n")
+    assert "  - docs/product/spec.md is missing or empty\n" in error
+    assert "  - tests/acceptance/ has no runner configuration" in error
+
+
+def test_check_of_an_approved_plan_names_no_next_step(tmp_path, capsys):
+    repo = make_checkable_repo(tmp_path / "approved").resolve()
+    approve_plan(repo)
+    assert cli.main(["check", str(repo)]) == 0
+    output = capsys.readouterr().out
+    assert "unchanged since." in output and "aba approve" not in output
+
+
+def test_approve_first_time_shows_the_runner_configuration(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "default_control_root", lambda repo_root: tmp_path / "control")
+    repo = make_checkable_repo(tmp_path / "repo").resolve()
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "plan")
+    assert cli.main(["approve", str(repo), "--yes", "--by", "tester"]) == 0
+    assert "=== tests/acceptance/playwright.config.ts (runner configuration) ===" in capsys.readouterr().out
+
+
+# --- approve --commit ---
+
+
+@pytest.fixture()
+def planned_repo(tmp_path, monkeypatch):
+    """A freshly planned app: planning files written, nothing committed yet."""
+    monkeypatch.setattr(cli, "default_control_root", lambda repo_root: tmp_path / "control")
+    return make_checkable_repo(tmp_path / "planned").resolve()
+
+
+def test_approve_commit_stamps_and_commits_the_planning_files(planned_repo, capsys):
+    (planned_repo / ".gitignore").write_text(".claude/settings.local.json\n")
+    assert cli.main(["approve", str(planned_repo), "--yes", "--commit", "--by", "tester"]) == 0
+    assert "Approved by tester and committed." in capsys.readouterr().out
+    assert require_approved_plan(planned_repo).approved.by == "tester"
+    assert run_git(planned_repo, "status", "--porcelain") == ""
+    assert run_git(planned_repo, "log", "--format=%s").splitlines() == ["Approve plan (by tester)"]
+
+
+def test_approve_commit_refuses_files_outside_planning_and_stamps_nothing(planned_repo, capsys):
+    (planned_repo / "notes.txt").write_text("scratch")
+    (planned_repo / "tests/acceptance/I1").mkdir()
+    (planned_repo / "tests/acceptance/I1/test_early.py").write_text("")
+    assert cli.main(["approve", str(planned_repo), "--yes", "--commit", "--by", "tester"]) == 1
+    error = capsys.readouterr().err
+    assert "notes.txt" in error and "tests/acceptance/I1/test_early.py" in error
+    assert load_plan(planned_repo).approved is None
+
+
+def test_approve_commit_commits_an_already_approved_plan(planned_repo, capsys):
+    assert cli.main(["approve", str(planned_repo), "--yes", "--by", "tester"]) == 0
+    assert cli.main(["approve", str(planned_repo), "--yes", "--commit"]) == 0
+    assert "Committed." in capsys.readouterr().out
+    assert run_git(planned_repo, "status", "--porcelain") == ""

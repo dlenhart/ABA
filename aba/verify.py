@@ -1,4 +1,4 @@
-"""Stage 5, verify: checks on what agents actually did."""
+"""Stage 5, verify: checks on what agents actually did, and on the plan before it is approved."""
 
 import hashlib
 import json
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from aba.plan import Plan
+from aba.plan import PLAN_FILE, WORKBENCH_DOCKERFILE, Plan, PlanInvalid, compute_plan_hash, load_plan
 from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY, Role
 from aba.runtime import (
     COMPOSE_FILE,
@@ -21,7 +21,9 @@ from aba.runtime import (
     ComposeStack,
     ComposeUnavailable,
     Workbench,
+    WorkbenchDockerfileInvalid,
     WorkbenchUnavailable,
+    check_app_dockerfile,
 )
 
 
@@ -429,6 +431,15 @@ def _run_tests(
         return None, GateResult(False, f"{label}: report unreadable ({error})", result.output_tail)
 
 
+# A missing scenario is most often a passing test whose name lacks the tag, so the feedback says how
+# to tag one, and QA fixes it in its next round instead of the coder getting a round with no work.
+SCENARIO_TAG_HINT = (
+    "A scenario counts only through a test in its item's folder (tests/acceptance/<item>/) whose name, as "
+    "the JUnit report shows it, contains [<id>]. Playwright: test('[S1] ...'). pytest: "
+    "@pytest.mark.parametrize(\"scenario\", [\"S1\"]), which names the test test_x[S1]."
+)
+
+
 def _judge(report: TestReport, label: str, missing_scenarios: list[str], skipped_scenarios: list[str]) -> GateResult:
     summary = f"{label}: {report.ran} ran, {report.failed} failed"
     problems: list[str] = []
@@ -436,6 +447,8 @@ def _judge(report: TestReport, label: str, missing_scenarios: list[str], skipped
         problems.append("no tests ran (all skipped)")
     problems += [f"failed: {case.name}" for case in report.cases if case.outcome == "failed"]
     problems += [f"no test for scenario {scenario_id}" for scenario_id in missing_scenarios]
+    if missing_scenarios:
+        problems.append(SCENARIO_TAG_HINT)
     problems += [f"skipped test for scenario {scenario_id}" for scenario_id in skipped_scenarios]
     return GateResult(not problems, summary, "\n".join(problems))
 
@@ -579,6 +592,97 @@ def describe_compose_rules(plan: Plan) -> str:
         "Anything else (privileged, cap_add, network_mode, pid, ipc, devices, security_opt, container_name, "
         "secrets, configs, external networks or volumes, volume driver options) is refused.",
     ])
+
+
+# --- plan check ---
+# `aba check`: everything the planning step must produce, checked before the user approves. The
+# plan itself goes through the same loader `aba run` uses, so planning and running can't disagree.
+# Text checks on the runner configuration are substring checks: they catch omissions, not intent.
+
+PRODUCT_SPEC = Path("docs/product/spec.md")
+ARCHITECTURE_OVERVIEW = Path("docs/architecture/overview.md")
+REPORT_PATH_VARIABLE = "ABA_REPORT_PATH"
+APP_URL_VARIABLE = "ABA_APP_URL"
+TEMPLATE_PLACEHOLDER_OPENING = "{{"
+
+
+def check_plan_files(repo_root: Path) -> list[str]:
+    """Every problem with the planning files, in one list (empty when the plan is ready to approve)."""
+    findings: list[str] = []
+    if not (repo_root / ".git").exists():
+        findings.append(f"{repo_root} is not a git repository: run git init (ABA builds new apps in their own repo)")
+    plan: Plan | None = None
+    try:
+        plan = load_plan(repo_root)
+    except PlanInvalid as error:
+        findings.append(f"{PLAN_FILE}: {error}")
+    workbench_dockerfile = repo_root / WORKBENCH_DOCKERFILE
+    if workbench_dockerfile.is_file():
+        try:
+            check_app_dockerfile(workbench_dockerfile.read_text(encoding="utf-8"))
+        except WorkbenchDockerfileInvalid as error:
+            findings.append(str(error))
+    for document in (PRODUCT_SPEC, ARCHITECTURE_OVERVIEW):
+        path = repo_root / document
+        if not path.is_file() or not path.read_text(encoding="utf-8", errors="replace").strip():
+            findings.append(f"{document} is missing or empty")
+
+    runner_files = acceptance_runner_files(repo_root)
+    if not runner_files:
+        findings.append(f"{ACCEPTANCE_TEST_DIRECTORY}/ has no runner configuration (playwright.config.ts or conftest.py)")
+    for name, text in runner_files.items():
+        if TEMPLATE_PLACEHOLDER_OPENING in text:
+            findings.append(f"{ACCEPTANCE_TEST_DIRECTORY}/{name} still has an unfilled {{{{placeholder}}}}")
+    if plan is None:
+        return findings
+
+    if REPORT_PATH_VARIABLE not in plan.run.unit_tests:
+        findings.append(f"{PLAN_FILE}: run.unit_tests must write JUnit XML to ${REPORT_PATH_VARIABLE}")
+    if ACCEPTANCE_TEST_DIRECTORY not in plan.run.acceptance_tests:
+        findings.append(f"{PLAN_FILE}: run.acceptance_tests must run the tests under {ACCEPTANCE_TEST_DIRECTORY}/")
+    if not runner_files:
+        return findings  # the missing configuration is the finding; its contents can't be judged yet
+    runner_text = "\n".join(_without_comment_lines(text) for text in runner_files.values())
+    # Only a Playwright config can choose the report file; a pytest conftest can't, so pytest's
+    # command must pass --junitxml itself.
+    reporting_config_text = "\n".join(
+        _without_comment_lines(text) for name, text in runner_files.items() if name.startswith("playwright.config.")
+    )
+    if REPORT_PATH_VARIABLE not in plan.run.acceptance_tests and REPORT_PATH_VARIABLE not in reporting_config_text:
+        findings.append(f"{PLAN_FILE}: run.acceptance_tests must write JUnit XML to ${REPORT_PATH_VARIABLE}")
+    if plan.app_kind in ("web", "api") and APP_URL_VARIABLE not in runner_text:
+        findings.append(
+            f"{ACCEPTANCE_TEST_DIRECTORY}/: the runner configuration must test {APP_URL_VARIABLE} when it is set, "
+            "and then start no app"
+        )
+    return findings
+
+
+def _without_comment_lines(text: str) -> str:
+    """Drop whole-line `//` and `#` comments, so a variable named only in a comment doesn't count."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("//", "#")))
+
+
+def acceptance_runner_files(repo_root: Path) -> dict[str, str]:
+    """Regular files directly in the acceptance folder (not subfolders, not symlinks), by name."""
+    directory = repo_root / ACCEPTANCE_TEST_DIRECTORY
+    if not directory.is_dir() or directory.is_symlink():
+        return {}
+    return {
+        entry.name: entry.read_text(encoding="utf-8", errors="replace")
+        for entry in sorted(directory.iterdir())
+        if entry.is_file() and not entry.is_symlink()
+    }
+
+
+def describe_approval(repo_root: Path) -> str:
+    """Where the plan stands with the user's approval. Call only for a plan that loads."""
+    approval = load_plan(repo_root).approved
+    if approval is None:
+        return "Not approved yet."
+    if approval.plan_hash == compute_plan_hash(repo_root):
+        return f"Approved by {approval.by} at {approval.at}, unchanged since."
+    return f"Changed since {approval.by} approved it at {approval.at}; approve it again."
 
 
 # --- output scan ---

@@ -32,6 +32,22 @@ def approve_plan(repo: Path) -> None:
     edit_plan(repo, lambda d: d.update(approved={"by": "tester", "at": "2026-12-14T10:00:00Z", "plan_hash": plan_hash}))
 
 
+CHECKABLE_RUNNER_CONFIG = """\
+// Stand-in runner configuration: names what `aba check` looks for.
+const appUrl = process.env.ABA_APP_URL;
+export default { reporter: [['junit', { outputFile: process.env.ABA_REPORT_PATH }]] };
+"""
+
+
+def make_checkable_repo(destination: Path) -> Path:
+    """The valid plan plus a runner configuration: a repo `aba check` passes."""
+    repo = copy_valid_plan_repo(destination)
+    edit_plan(repo, lambda d: d["run"].update(acceptance_tests="npx playwright test -c tests/acceptance"))
+    (repo / "tests" / "acceptance").mkdir(parents=True)
+    (repo / "tests" / "acceptance" / "playwright.config.ts").write_text(CHECKABLE_RUNNER_CONFIG)
+    return repo
+
+
 # --- git fixtures ---
 
 def run_git(repo: Path, *arguments: str) -> str:

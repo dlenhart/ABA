@@ -24,7 +24,12 @@ The reviewed diff for this item (what changed since the item started): $review_d
 - Put this item's acceptance tests in `$acceptance_directory`, and only there.
 - Every test's name contains its scenario id in brackets, e.g. `[S1] adding a recipe shows it in
   the list`. Write at least one test per scenario. ABA counts a scenario as covered only through
-  tests in this folder whose names carry its tag.
+  tests in this folder whose names carry its tag, as the JUnit report shows them; an id in a
+  docstring, a comment, or your message doesn't count. How to put it in the name:
+  - Playwright: in the title, `test('[S1] adding a recipe shows it in the list', ...)`.
+  - pytest: a function name can't hold brackets, so parametrize it, which puts the id in the test's
+    name (`test_adds_recipe[S1]`):
+    `@pytest.mark.parametrize("scenario", ["S1"])` on `def test_adds_recipe(..., scenario):`.
 - Test what the scenario says, through the app's real interface: a browser for web apps, real
   invocations for CLIs, real requests for APIs. Don't call internal functions.
 - The plan's commands:

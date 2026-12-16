@@ -162,6 +162,9 @@ they are.
 
 ## 1. Planning (changes in the `claude` repo)
 
+*Revised 2026-12-16:* planning ships in this repo instead, as the `/aba:plan` skill of ABA's Claude
+Code plugin, so ABA can be open-sourced on its own. See `docs/superpowers/HANDOFF.md`.
+
 `plan-architecture` today produces structure only (modules, layers, data, ADRs). ABA also needs
 behavior and UI. The planning phase must additionally produce:
 
@@ -257,7 +260,7 @@ true && rm …`). Every one must be refused. The suite runs before each release 
 
 - **Image assembled per app**, because the stack is decided in planning (*revised in Plan 3, with
   the user: no per-language fragments*):
-  - **Base image** (`workbench/base.Dockerfile`, always): Playwright's official image
+  - **Base image** (`aba/workbench/base.Dockerfile`, always): Playwright's official image
     (`mcr.microsoft.com/playwright:v1.66.0-noble`: Node and browsers), plus git, build tools,
     `python3`, and the Postgres and Redis clients. It exports `ABA_PLAYWRIGHT_VERSION` so web apps
     pin `@playwright/test` to the browsers in the image.
@@ -617,9 +620,9 @@ aba/                 # Python package, one module per harness stage (see Vocabul
   runtime.py         #   4. workbench port, mounts, Docker, images    (Plans 1, 3)
   verify.py          #   5. integrity, gates, audits, step checks     (Plans 1, 2)
   observability.py   #   call log, run summary                        (Plan 2)
-prompts/             # role prompts: coder.md, reviewer.md, qa.md
+aba/prompts/         # role prompts: coder.md, reviewer.md, qa.md (inside the package since Plan 5)
 schema/              # plan.yaml schema (versioned)
-workbench/           # base.Dockerfile (apps add theirs as aba/workbench.Dockerfile)
+aba/workbench/       # base.Dockerfile (apps add theirs as aba/workbench.Dockerfile)
 aba/cli.py           # CLI: run, start, approve, unblock (installed as `aba`; no bin/ shim)
 tests/               # unit tests (fakes), guardrail tests, integration test with a sample plan
 docs/
