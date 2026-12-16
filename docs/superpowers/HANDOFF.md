@@ -37,11 +37,11 @@ deferred minor finding) are in `.superpowers/sdd/<plan>/progress.md` (git-ignore
   ABA's needs (new apps only, fixed output paths); it is its own skill now, not a mirror.
 - **`superpowers:brainstorming` is not copied** (third-party). `/aba:plan` runs its own short product
   interview and may use brainstorming when it is installed.
-- **Install:** `/plugin install` gives the skills; `scripts/install.sh` installs and checks the
-  Python side (uv, Docker Desktop + Compose 2.24+, Claude Code signed in, `uv sync`,
-  `uv tool install --editable .`, optionally pre-building the workbench base image). It says plainly
-  what's missing and is safe to re-run. The skills check that `aba` is on the PATH and, if not, tell
-  the user to run the install script (or offer to run it).
+- **Install:** `/plugin install` gives the skills; `scripts/install.sh` installs the `aba` command
+  (editable from a checkout; refuses to replace an editable install from a copy unless
+  `--replace-editable`) and ends with `aba doctor`, which checks Docker Desktop, Compose 2.24+, and
+  Claude Code's sign-in and names each fix. It installs nothing else. `/aba:plan` runs `aba doctor`
+  and points at the script when `aba` is missing or a different version (Plan 6).
 - **A `CLAUDE.md` for this repo** (none exists yet) says how to get set up (the install script) and
   how this repo is worked on. Note: a repo's `CLAUDE.md` loads only when Claude is opened in that
   repo, not for plugin users, so user-facing setup must also live in the skills and the README.
@@ -62,8 +62,9 @@ deferred minor finding) are in `.superpowers/sdd/<plan>/progress.md` (git-ignore
      approve and continue in the same session, without a list of commands.
    - in a terminal: `aba approve . --commit`, `aba run .`, walk away.
    The agents decide how to implement it.
-3. **If blocked: `/aba:unblock` in Claude** reads `BLOCKED.md` and the round files and helps the
-   user choose (fix code, change the plan, write guidance); the user runs `aba unblock` and `aba run`.
+3. **Later, or if blocked: `/aba:resume` in Claude** runs `aba status`, reports a finished build,
+   helps with a block (`BLOCKED.md`, the round files, then `aba unblock`), and continues a stopped
+   one in the background. A build started from `/aba:plan` gets the same help in that session.
 4. **Done:** `aba start .`.
 
 Approval stays the user's act: only the typed word `approve` counts, and ABA, not Claude, makes
@@ -79,18 +80,25 @@ variables reach them; confirm in the first real run from a session.
    the coder and QA prompts already pin it. `prompts/` and `workbench/` moved into the package
    (`aba/prompts/`, `aba/workbench/`) so the non-editable `uv tool install` the skill suggests
    works; a test checks the wheel carries them.
-2. **`/aba:unblock`.** Smaller now: `/aba:plan` step 7 already handles a block when the build was
-   started from the session. `/aba:unblock` is for builds started from a terminal (and could share
-   step 7's text).
-3. **`scripts/install.sh`**; then point `/aba:plan`'s "aba is missing" message (now
-   `uv tool install --reinstall "${CLAUDE_PLUGIN_ROOT}"`) and `CLAUDE.md`'s setup section at it.
+2. **Done (Plan 7), reshaped as `/aba:resume`** plus `aba status`: picks up any build (from a
+   terminal or a closed session); the run-and-watch steps live in `skills/plan/build.md`, shared
+   with `/aba:plan`. Plan: `docs/superpowers/plans/2026-12-16-plan-7-resume.md`.
+3. **Done (Plan 6).** `scripts/install.sh` (installs `aba`, editable from a checkout; offers the
+   image build; ends with `aba doctor`) and `aba doctor [--build-image]` / `aba --version`.
+   `/aba:plan` runs the doctor at the start (missing or mismatched `aba` → the install script) and
+   before a build. Plan: `docs/superpowers/plans/2026-12-16-plan-6-install-and-doctor.md`.
 4. **Security fixes** (the Plan 3/4 security minors).
-5. **Open-source prep:** `LICENSE` (MIT), README "Security model" section (what the guardrails stop
-   and don't), check Anthropic's terms on automated `claude -p` use with a subscription vs an API
-   key and state what's supported, decide what stays of `docs/superpowers/` (the design doc is worth
-   keeping as `docs/design.md`), remove `.DS_Store`, scrub fixtures for local paths, consider the
-   name's searchability, plugin `author`/`repository`/icon and a marketplace description (`claude
-   plugin validate .` warns on them), then release.
+5. **Done (Plan 9), apart from publishing.** MIT `LICENSE` (Drew D. Lenhart), plugin and package
+   metadata pointing at `https://github.com/dlenhart/ABA`, README rewritten for strangers (badges,
+   install from GitHub, "Usage and terms", "Security model"), CI (`.github/workflows/test.yml`,
+   macOS), tracked `.DS_Store` files removed, gitleaks clean (the scanner test's fake key is now
+   assembled at run time). `docs/superpowers/` stays public by the user's choice. Subscription only
+   (the user's choice after the terms research; API-key support could come later). Plan:
+   `docs/superpowers/plans/2026-12-16-plan-9-release-prep.md`.
+
+   **Left for the user to publish:** rename the GitHub repo to `ABA` (Settings → General), commit,
+   push, make it public, then check the README renders and the tests badge turns green after the
+   first CI run. Optional: a plugin icon (`claude plugin validate .` notes it's missing).
 
 ### First real run from a session (2026-12-16, `~/Desktop/current_programs/aba_test`)
 
@@ -130,20 +138,12 @@ say so in the item's description, so agents don't spend effort on it.
 Backward compatibility: a Plan 3-era approved `web`/`api` plan without `package` no longer loads;
 add `package` and re-approve (no real runs exist yet, so nothing is stranded).
 
-## Install script details (work list item 3; asked for by the user, 2026-12-14)
-
-Setting ABA up is several manual commands today: install uv (`brew install uv`), check Docker Desktop
-is running with Compose 2.24 or newer, check Claude Code is signed in, `uv sync`, and
-`uv tool install --editable .` (which puts `aba` on the PATH via `~/.local/bin`). Write one script
-(e.g. `scripts/install.sh`) that does or checks each step, says plainly what's missing and how to
-fix it, and is safe to re-run. It could also pre-build the workbench base image, so the first
-`aba run` doesn't spend several minutes on it. Plan it with the user first, as usual.
-
 ## Still-open deferred minors (from Plans 3 and 4)
 
 The security ones (no `--cap-drop`/`no-new-privileges`, `read_report` following host symlinks, the
-credentials file briefly 0644, the Postgres superuser) are work list item 4 and must be fixed before
-release.
+credentials file briefly 0644, the Postgres superuser) are fixed (Plan 8). Of the Plan 3 list below,
+only these remain: quiesce can miss live processes with an empty cmdline; services never quiesced;
+base image pinned by tag, not digest (left as is, by the user's decision).
 
 See the Plan 4 ledger for the full list. From Plan 4, the ones a user might notice first: REPORT.md
 prints a literal `<service>` for a CLI plan without `package` and calls a build-only CLI "packaged";

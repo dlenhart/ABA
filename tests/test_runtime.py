@@ -1,5 +1,8 @@
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -21,9 +24,14 @@ from aba.runtime import (
 
 # --- docker client ---
 
-def test_unreachable_daemon_raises(monkeypatch):
+@pytest.mark.parametrize("message", [
+    "Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?",
+    "failed to connect to the docker API at unix:///Users/x/.docker/run/docker.sock; check if the path is correct "
+    "and if the daemon is running: dial unix /Users/x/.docker/run/docker.sock: connect: no such file or directory",
+])
+def test_unreachable_daemon_raises(monkeypatch, message):
     def fake_run(*arguments, **keywords):
-        return subprocess.CompletedProcess(arguments, 1, "", "Cannot connect to the Docker daemon at unix:///x")
+        return subprocess.CompletedProcess(arguments, 1, "", message)
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(DockerUnavailable):
         CliDockerClient().run(["ps"], 5)
@@ -198,7 +206,7 @@ from aba.runtime import (  # noqa: E402
 )
 from tests.fakes import FakeDocker  # noqa: E402
 
-CREDENTIALS = {"POSTGRES_PASSWORD": "pw"}
+CREDENTIALS = {"POSTGRES_PASSWORD": "pw", "POSTGRES_APP_PASSWORD": "app-password-0123456789"}
 FAILED = DockerResult(1, "", "boom", False)
 
 
@@ -212,6 +220,7 @@ def test_postgres_run_arguments():
     docker, _ = started_services(Service(name="postgres", version="16"))
     assert docker.commands("run") == [[
         "run", "-d", "--name", "aba-recipes-postgres", "--network", "aba-recipes-net",
+        "--security-opt", "no-new-privileges",
         "-v", "aba-recipes-postgres-data:/var/lib/postgresql/data",
         "-e", "POSTGRES_USER=aba", "-e", "POSTGRES_PASSWORD=pw", "-e", "POSTGRES_DB=app", "postgres:16"]]
     assert not any("-p" in call for call in docker.calls)
@@ -225,12 +234,13 @@ def test_postgres_18_uses_new_data_directory():
 def test_redis_run_arguments():
     docker, _ = started_services(Service(name="redis", version="7"))
     assert docker.commands("run")[0] == ["run", "-d", "--name", "aba-recipes-redis", "--network", "aba-recipes-net",
+                                         "--security-opt", "no-new-privileges",
                                          "-v", "aba-recipes-redis-data:/data", "redis:7"]
 
 
 def test_environment_urls():
     _, environment = started_services(Service(name="postgres", version="16"), Service(name="redis", version="7"))
-    assert environment == {"DATABASE_URL": "postgresql://aba:pw@aba-recipes-postgres:5432/app",
+    assert environment == {"DATABASE_URL": "postgresql://app:app-password-0123456789@aba-recipes-postgres:5432/app",
                            "REDIS_URL": "redis://aba-recipes-redis:6379/0"}
 
 
@@ -254,7 +264,51 @@ def test_credentials_file_mode_600_and_reused(tmp_path):
     first = load_or_create_credentials(path, tmp_path / "repo")
     assert oct(path.stat().st_mode & 0o777) == "0o600"
     assert load_or_create_credentials(path, tmp_path / "repo") == first
-    assert len(first["POSTGRES_PASSWORD"]) >= 24
+    assert len(first["POSTGRES_PASSWORD"]) >= 24 and len(first["POSTGRES_APP_PASSWORD"]) >= 24
+
+
+def test_credentials_file_is_created_private(tmp_path, monkeypatch):
+    opened = []
+    real_open = os.open
+    monkeypatch.setattr(os, "open", lambda path, flags, mode=0o777: opened.append((flags, mode)) or real_open(path, flags, mode))
+    load_or_create_credentials(tmp_path / "control" / "services.env", tmp_path / "repo")
+    assert [mode for _, mode in opened] == [0o600]  # private from the moment it exists
+
+
+def test_credentials_gain_the_app_password_and_keep_existing_keys(tmp_path):
+    path = tmp_path / "services.env"
+    path.write_text("POSTGRES_PASSWORD=old-superuser-password\n")
+    path.chmod(0o644)
+    credentials = load_or_create_credentials(path, tmp_path / "repo")
+    assert credentials["POSTGRES_PASSWORD"] == "old-superuser-password"
+    assert path.read_text().startswith("POSTGRES_PASSWORD=old-superuser-password\nPOSTGRES_APP_PASSWORD=")
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_postgres_app_role_is_set_up_after_health_and_has_no_superuser():
+    docker, _ = started_services(Service(name="postgres", version="16"))
+    health = docker.commands("exec aba-recipes-postgres pg_isready")
+    assert health and health[0][3:5] == ["-h", "127.0.0.1"]
+    [role_setup] = docker.commands("exec -i aba-recipes-postgres psql")
+    assert docker.calls.index(role_setup) > docker.calls.index(health[-1])
+    sql = docker.stdins[docker.calls.index(role_setup)]
+    assert "app-password" not in " ".join(role_setup)  # the password goes in on stdin, not in the process list
+    assert "IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app')" in sql
+    assert "ALTER ROLE app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'app-password-0123456789'" in sql
+    assert "ALTER DATABASE app OWNER TO app" in sql and "ALTER SCHEMA public OWNER TO app" in sql
+    assert "ON_ERROR_STOP=1" in role_setup and role_setup[-2:] == ["-f", "-"]
+
+
+def test_postgres_app_role_failure_and_bad_password_are_refused():
+    from aba.runtime import ServiceFailedToStart
+
+    failing = FakeDocker(responses={"exec -i aba-recipes-postgres psql": [DockerResult(1, "", "permission denied", False)]})
+    with pytest.raises(ServiceFailedToStart, match="permission denied"):
+        started_services(Service(name="postgres", version="16"), docker=failing)
+    manager = ServiceManager(FakeDocker(), "aba-recipes-workbench", {**CREDENTIALS, "POSTGRES_APP_PASSWORD": "x'; DROP"},
+                             sleep=lambda seconds: None)
+    with pytest.raises(ValueError, match="unexpected characters"):
+        manager.start((Service(name="postgres", version="16"),))
 
 
 def test_credentials_never_inside_repo(tmp_path):
@@ -295,6 +349,16 @@ def test_start_arguments(tmp_path):
     assert not any("docker.sock" in part for part in run)
     assert run[run.index("--pids-limit") + 1] == "4096"
     assert run[run.index("--memory") + 1] == "8g"
+
+
+def test_workbench_runs_with_reduced_privileges(tmp_path):
+    docker, _, _ = started_workbench(tmp_path)
+    run = docker.commands("run")[0]
+    assert run[run.index("--security-opt") + 1] == "no-new-privileges"
+    assert run[run.index("--cap-drop") + 1] == "ALL"
+    added = {run[index + 1] for index, part in enumerate(run) if part == "--cap-add"}
+    assert added == {"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "NET_BIND_SERVICE"}
+    assert "NET_RAW" not in added
 
 
 def test_execute_arguments(tmp_path):
@@ -564,3 +628,151 @@ def test_down_never_raises(tmp_path):
 
     docker.run = broken
     stack.down()  # prints, doesn't raise
+
+
+# --- readiness (aba doctor) ---
+
+
+def test_require_compose_version_returns_or_refuses():
+    from aba.runtime import ComposeUnavailable, require_compose_version
+
+    assert require_compose_version(FakeDocker(responses={"compose version": [DockerResult(0, "v2.24.0\n", "", False)]})) == "v2.24.0"
+    with pytest.raises(ComposeUnavailable, match="older than 2.24"):
+        require_compose_version(FakeDocker(responses={"compose version": [DockerResult(0, "2.23.9\n", "", False)]}))
+    with pytest.raises(ComposeUnavailable, match="not available"):
+        require_compose_version(FakeDocker(responses={"compose version": [DockerResult(1, "", "unknown command", False)]}))
+
+
+def test_build_base_image_builds_once_and_only_the_base():
+    from aba.runtime import build_base_image, image_recipe
+
+    absent = DockerResult(1, "", "No such image", False)
+    docker = FakeDocker(responses={"image inspect": [absent]})
+    tag = build_base_image(docker)
+    with tempfile.TemporaryDirectory() as empty:
+        assert tag == image_recipe(Path(empty)).tag
+    assert len(docker.commands("build")) == 1
+    assert "# --- aba/workbench.Dockerfile ---" not in docker.stdins[-1]  # base only, no app additions
+
+    present = FakeDocker()
+    assert build_base_image(present) == tag and present.commands("build") == []
+
+
+def test_build_base_image_failure_is_reported():
+    from aba.runtime import WorkbenchBuildFailed, build_base_image
+
+    docker = FakeDocker(responses={"image inspect": [DockerResult(1, "", "", False)],
+                                   "build": [DockerResult(1, "", "network down", False)]})
+    with pytest.raises(WorkbenchBuildFailed, match="network down"):
+        build_base_image(docker)
+
+
+# --- reading reports safely ---
+
+
+def test_read_report_reads_a_regular_file_and_misses_cleanly(tmp_path):
+    _, workbench, _ = started_workbench(tmp_path)
+    (tmp_path / "control/reports/unit.xml").write_text("<testsuite/>")
+    assert workbench.read_report("unit.xml") == "<testsuite/>"
+    assert workbench.read_report("absent.xml") is None
+
+
+@pytest.mark.parametrize("target", ["outside", "inside"])
+def test_read_report_refuses_links(tmp_path, target):
+    from aba.runtime import UnsafeReport
+
+    _, workbench, _ = started_workbench(tmp_path)
+    reports = tmp_path / "control/reports"
+    secret = tmp_path / "id_rsa" if target == "outside" else reports / "real.xml"
+    secret.write_text("PRIVATE KEY")
+    (reports / "unit.xml").symlink_to(secret)
+    with pytest.raises(UnsafeReport, match="is a link"):
+        workbench.read_report("unit.xml")
+
+
+def test_read_report_refuses_a_named_pipe_without_hanging(tmp_path):
+    from aba.runtime import UnsafeReport
+
+    _, workbench, _ = started_workbench(tmp_path)
+    os.mkfifo(tmp_path / "control/reports/unit.xml")
+    with pytest.raises(UnsafeReport, match="isn't a regular file"):
+        workbench.read_report("unit.xml")
+
+
+def test_read_report_takes_names_not_paths(tmp_path):
+    _, workbench, _ = started_workbench(tmp_path)
+    with pytest.raises(ValueError):
+        workbench.read_report("../services.env")
+
+
+def test_read_report_refuses_what_it_cannot_read_safely(tmp_path):
+    import socket
+
+    from aba.runtime import UnsafeReport
+
+    _, workbench, _ = started_workbench(tmp_path)
+    reports = tmp_path / "control/reports"
+    locked = reports / "locked.xml"
+    locked.write_text("<testsuite/>")
+    locked.chmod(0o000)
+    with pytest.raises(UnsafeReport, match="can't be read"):
+        workbench.read_report("locked.xml")
+    (reports / "folder.xml").mkdir()
+    with pytest.raises(UnsafeReport):
+        workbench.read_report("folder.xml")
+    listener = socket.socket(socket.AF_UNIX)
+    here = os.getcwd()
+    try:
+        os.chdir(reports)  # a socket's path must be short, so bind it by its name
+        listener.bind("sock.xml")
+        with pytest.raises(UnsafeReport):
+            workbench.read_report("sock.xml")
+    finally:
+        os.chdir(here)
+        listener.close()
+
+
+def test_read_report_refuses_a_huge_report(tmp_path, monkeypatch):
+    import aba.runtime as runtime
+
+    monkeypatch.setattr(runtime, "MAX_REPORT_BYTES", 10)
+    _, workbench, _ = started_workbench(tmp_path)
+    (tmp_path / "control/reports/unit.xml").write_text("x" * 11)
+    with pytest.raises(runtime.UnsafeReport, match="larger than"):
+        workbench.read_report("unit.xml")
+
+
+def test_clear_report_removes_a_folder_left_in_its_place(tmp_path):
+    _, workbench, _ = started_workbench(tmp_path)
+    left = tmp_path / "control/reports/unit.xml"
+    (left / "nested").mkdir(parents=True)
+    workbench.clear_report("unit.xml")
+    assert not left.exists()
+
+
+def test_credentials_link_is_refused_and_loose_mode_is_tightened(tmp_path):
+    real = tmp_path / "elsewhere.env"
+    real.write_text("POSTGRES_PASSWORD=a\nPOSTGRES_APP_PASSWORD=b\n")
+    link = tmp_path / "control" / "services.env"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match="not a link"):
+        load_or_create_credentials(link, tmp_path / "repo")
+    loose = tmp_path / "loose.env"
+    loose.write_text("POSTGRES_PASSWORD=a\nPOSTGRES_APP_PASSWORD=b\n")
+    loose.chmod(0o644)
+    assert load_or_create_credentials(loose, tmp_path / "repo") == {"POSTGRES_PASSWORD": "a", "POSTGRES_APP_PASSWORD": "b"}
+    assert oct(loose.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize("name", ["docker-compose.yml", ".env"])
+def test_compose_refuses_linked_host_files(tmp_path, name):
+    from aba.runtime import ComposeInvalid
+
+    docker, stack, repo = compose_stack(tmp_path, {})
+    (repo / name).unlink(missing_ok=True)
+    (repo / name).symlink_to(tmp_path / "secret")
+    for action in (stack.resolved_config, lambda: stack.up(60), lambda: stack.build(60)):
+        with pytest.raises(ComposeInvalid, match="is a link"):
+            action()
+    stack.down()  # teardown still works

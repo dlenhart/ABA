@@ -20,6 +20,7 @@ from aba.runtime import (
     ComposeInvalid,
     ComposeStack,
     ComposeUnavailable,
+    UnsafeReport,
     Workbench,
     WorkbenchDockerfileInvalid,
     WorkbenchUnavailable,
@@ -422,7 +423,10 @@ def _run_tests(
         return None, GateResult(False, f"{label}: timed out after {GATE_TIMEOUT_SECONDS}s", result.output_tail)
     if result.exit_code != 0:
         return None, GateResult(False, f"{label}: command exited {result.exit_code}", result.output_tail)
-    report_text = workbench.read_report(report_name)
+    try:
+        report_text = workbench.read_report(report_name)
+    except UnsafeReport as error:
+        return None, GateResult(False, f"{label}: {error}", result.output_tail)
     if report_text is None:
         return None, GateResult(False, f"{label}: no report written to $ABA_REPORT_PATH", result.output_tail)
     try:
@@ -743,8 +747,11 @@ def run_output_scan(workbench: Workbench) -> ScanResult:
     allow_comments = workbench.execute(f"grep -rl 'gitleaks:allow' {SCAN_DIRECTORY} || true", {}, 120)
     workbench.quiesce()
 
-    gitleaks_text = workbench.read_report(GITLEAKS_REPORT)
-    semgrep_text = workbench.read_report(SEMGREP_REPORT)
+    try:
+        gitleaks_text = workbench.read_report(GITLEAKS_REPORT)
+        semgrep_text = workbench.read_report(SEMGREP_REPORT)
+    except UnsafeReport as error:
+        raise FinalCheckError(f"scanner report refused: {error}") from error
     if gitleaks_text is None or semgrep_text is None:
         missing = [name for name, text in ((GITLEAKS_REPORT, gitleaks_text), (SEMGREP_REPORT, semgrep_text)) if text is None]
         raise FinalCheckError(f"scanner wrote no report: {', '.join(missing)}")

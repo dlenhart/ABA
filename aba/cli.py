@@ -3,14 +3,18 @@ outcomes into plain messages, exit codes, and a notification. No pipeline logic 
 
 import argparse
 import getpass
+import importlib.metadata
 import platform
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TextIO
 
+from aba.llm import ClaudeUnavailable, is_claude_signed_in
+from aba.observability import BuildStatus, RunStateUnreadable, describe_build_status
 from aba.orchestrator import DirtyWorkingTree, RunOutcome, UnblockRefused, run_plan, unblock
 from aba.plan import (
     HASHED_DOCUMENT_DIRECTORIES,
@@ -31,6 +35,7 @@ from aba.repository import (
     RunLock,
     default_control_root,
     find_last_approved_commit,
+    is_run_active,
     open_trusted_repository,
     run_lock_path,
 )
@@ -43,9 +48,12 @@ from aba.runtime import (
     minimal_docker_environment,
     ComposeStack,
     ComposeUnavailable,
+    DockerClient,
     DockerUnavailable,
     WorkbenchBuildFailed,
     WorkbenchDockerfileInvalid,
+    build_base_image,
+    require_compose_version,
 )
 from aba.verify import (
     UntrustedRepository, acceptance_runner_files, check_compose_config, check_plan_files, describe_approval,
@@ -69,7 +77,7 @@ _EXIT_CODES = {
 KNOWN_REFUSALS: tuple[type[Exception], ...] = (
     PlanNotApproved, PlanChangedSinceApproval, PlanInvalid, DirtyWorkingTree, UntrustedRepository,
     RunAlreadyActive, WorkbenchDockerfileInvalid, WorkbenchBuildFailed, UnblockRefused, ComposeInvalid,
-    ComposeUnavailable,
+    ComposeUnavailable, RunStateUnreadable,
 )
 
 NOTIFICATION_TITLE = "ABA"
@@ -113,6 +121,8 @@ class MacNotifier:
 
 def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    if arguments.command == "doctor":
+        return _doctor(arguments.build_image)
     repo = Path(arguments.repo).expanduser().resolve()
     try:
         if arguments.command == "run":
@@ -120,9 +130,11 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
         if arguments.command == "start":
             return _start(repo)
         if arguments.command == "approve":
-            return _approve(repo, arguments.yes, arguments.by, arguments.commit)
+            return _approve(repo, arguments.yes, arguments.by, arguments.commit, arguments.dry_run)
         if arguments.command == "check":
             return _check(repo)
+        if arguments.command == "status":
+            return _status(repo, arguments.repo)
         return _unblock(repo, arguments.item)
     except KNOWN_REFUSALS as refusal:
         print(f"aba: {refusal}", file=sys.stderr)
@@ -131,11 +143,17 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aba", description="Build an approved app plan with Claude Code agents.")
+    parser.add_argument("--version", action="version", version=f"aba {aba_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="check this Mac is ready to build (Docker, Compose, Claude Code)")
+    doctor.add_argument("--build-image", action="store_true",
+                        help="also build the workbench image now (several minutes, about 4 GB)")
     run = commands.add_parser("run", help="build (or resume building) the approved plan")
     run.add_argument("repo", help="the app's repo")
     start = commands.add_parser("start", help=f"check {COMPOSE_FILE}, then run docker compose up")
     start.add_argument("repo")
+    status = commands.add_parser("status", help="where the build stands, and what to do next (read-only)")
+    status.add_argument("repo")
     check = commands.add_parser("check", help="check the plan files before approving (read-only)")
     check.add_argument("repo")
     approve = commands.add_parser("approve", help="show what changed in the plan and record your approval")
@@ -144,6 +162,8 @@ def _parser() -> argparse.ArgumentParser:
     approve.add_argument("--by", help="who approves (default: your user name)")
     approve.add_argument("--commit", action="store_true",
                          help="commit the planning files and the approval in one commit")
+    approve.add_argument("--dry-run", action="store_true",
+                         help="only show what would be approved (what changed, or the whole plan)")
     unblock_command = commands.add_parser("unblock", help="give a blocked item a fresh 3 rounds")
     unblock_command.add_argument("repo")
     unblock_command.add_argument("item")
@@ -221,6 +241,106 @@ def run_in_foreground(arguments: list[str], environment: dict[str, str]) -> int:
         return 130
 
 
+# --- doctor ---
+
+DOCKER_DESKTOP_URL = "https://www.docker.com/products/docker-desktop/"
+
+
+def aba_version() -> str:
+    return importlib.metadata.version("aba")
+
+
+@dataclass(frozen=True)
+class DoctorCheck:
+    """One line of `aba doctor`: what was checked, whether it is ready, and the fix when it isn't."""
+
+    name: str
+    is_ready: bool
+    detail: str
+
+
+def _doctor(should_build_image: bool) -> int:
+    print(f"aba {aba_version()}")
+    checks = [_check_macos()]
+    docker = CliDockerClient()
+    docker_check = _check_docker(docker)
+    checks.append(docker_check)
+    if docker_check.is_ready:
+        checks.append(_check_compose(docker))
+    else:
+        checks.append(DoctorCheck("Docker Compose", False, "not checked: Docker isn't reachable"))
+    checks.append(_check_claude())
+    if should_build_image:
+        if all(check.is_ready for check in checks):
+            print("building the workbench image (several minutes the first time)...", flush=True)
+            checks.append(_build_workbench_image(docker))
+        else:
+            checks.append(DoctorCheck("Workbench image", False, "not built: fix the problems above first"))
+    for check in checks:
+        print(f"  {'ok' if check.is_ready else 'missing':8}{check.name}: {check.detail}")
+    problems = sum(not check.is_ready for check in checks)
+    if problems:
+        print(f"{problems} problem(s); fix them and run aba doctor again.")
+        return EXIT_ERROR
+    print(f"ABA {aba_version()} is ready.")
+    return EXIT_DONE
+
+
+def _check_macos() -> DoctorCheck:
+    if platform.system() == "Darwin":
+        return DoctorCheck("macOS", True, platform.mac_ver()[0] or "yes")
+    return DoctorCheck("macOS", False, f"ABA runs on macOS only for now (this is {platform.system()})")
+
+
+def _check_docker(docker: DockerClient) -> DoctorCheck:
+    try:
+        result = docker.run(["version", "--format", "{{.Server.Version}}"], 30)
+    except FileNotFoundError:
+        return DoctorCheck("Docker", False, f"install Docker Desktop: {DOCKER_DESKTOP_URL}")
+    except DockerUnavailable:
+        return DoctorCheck("Docker", False, "start Docker Desktop and wait until it says it's running")
+    if result.timed_out:
+        return DoctorCheck("Docker", False, "Docker didn't answer in 30 s: is Docker Desktop still starting?")
+    if not result.succeeded:
+        return DoctorCheck("Docker", False, f"docker version failed: {result.stderr.strip()[-300:]}")
+    return DoctorCheck("Docker", True, f"engine {result.stdout.strip()}")
+
+
+def _check_compose(docker: DockerClient) -> DoctorCheck:
+    try:
+        return DoctorCheck("Docker Compose", True, require_compose_version(docker))
+    except ComposeUnavailable as error:
+        return DoctorCheck("Docker Compose", False, f"update Docker Desktop ({error})")
+
+
+def _check_claude() -> DoctorCheck:
+    try:
+        if is_claude_signed_in():
+            return DoctorCheck("Claude Code", True, "signed in")
+        return DoctorCheck("Claude Code", False, "signed out: run claude auth login")
+    except ClaudeUnavailable as error:
+        return DoctorCheck("Claude Code", False, str(error))
+
+
+def _build_workbench_image(docker: DockerClient) -> DoctorCheck:
+    try:
+        return DoctorCheck("Workbench image", True, build_base_image(docker))
+    except WorkbenchBuildFailed as error:
+        return DoctorCheck("Workbench image", False, f"the build failed; run aba doctor --build-image again. {str(error)[-300:]}")
+    except DockerUnavailable:
+        return DoctorCheck("Workbench image", False, "Docker stopped during the build; start it and run aba doctor --build-image")
+
+
+_STATUS_EXIT_CODES = {BuildStatus.DONE: EXIT_DONE, BuildStatus.BLOCKED: EXIT_BLOCKED}
+
+
+def _status(repo: Path, shown_repo: str) -> int:
+    """Read-only: takes no lock, so it works while a build runs (and reports that it is running)."""
+    status, text = describe_build_status(repo, is_run_active(run_lock_path(repo)), shown_repo)
+    print(text)
+    return _STATUS_EXIT_CODES.get(status, EXIT_ERROR)
+
+
 def _check(repo: Path) -> int:
     """Read-only, so no lock: it may run while a build is going, and it never changes the repo."""
     findings = check_plan_files(repo)
@@ -236,7 +356,7 @@ def _check(repo: Path) -> int:
     return EXIT_DONE
 
 
-def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = False,
+def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = False, is_dry_run: bool = False,
              is_terminal: Callable[[], bool] = sys.stdin.isatty, ask: Callable[[str], str] = input) -> int:
     control = ControlDirectory(default_control_root(repo), repo).create()
     with RunLock(run_lock_path(repo)):
@@ -258,6 +378,9 @@ def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = 
         else:
             print("No approved version of the plan is in git history. The whole plan:\n")
             print(_plan_files_text(repo))
+        if is_dry_run:
+            print("\nNot approved (dry run).")
+            return EXIT_DONE
         if not yes:
             if not is_terminal():
                 print("aba: not a terminal; pass --yes to approve without asking", file=sys.stderr)

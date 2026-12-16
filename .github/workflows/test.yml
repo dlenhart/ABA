@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # ABA runs on macOS; the suite runs there too. The Docker and Claude suites are opt-in
+    # (ABA_RUN_*), so they're skipped here: they need Docker Desktop and a Claude login.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest -q

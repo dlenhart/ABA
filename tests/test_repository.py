@@ -4,6 +4,7 @@ import stat
 
 from aba.policy_gate import Role
 from aba.repository import (
+    is_run_active,
     ControlDirectory,
     HardenedGit,
     RunAlreadyActive,
@@ -229,3 +230,11 @@ def test_diff_shows_untracked_plan_file(plan_repo):
     diff = open_git().diff_against(commit, ("aba/plan.yaml", "docs/product"))
     assert "+Changed line" in diff
     assert "+A new flow" in diff and "flows.md" in diff
+
+
+def test_is_run_active_follows_the_lock(tmp_path):
+    lock = tmp_path / "aba-run.lock"
+    assert is_run_active(lock) is False and not lock.exists()  # never creates it
+    with RunLock(lock):
+        assert is_run_active(lock) is True
+    assert is_run_active(lock) is False

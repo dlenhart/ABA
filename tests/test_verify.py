@@ -956,3 +956,28 @@ def test_check_requires_junitxml_in_a_pytest_acceptance_command(tmp_path):
         document["run"]["acceptance_tests"] = "pytest tests/acceptance"
     edit_plan(repo, make_cli)
     assert "run.acceptance_tests must write JUnit XML to $ABA_REPORT_PATH" in _findings(repo)
+
+
+def test_gate_with_an_unsafe_report_fails_without_its_contents(plan, monkeypatch):
+    from aba.runtime import UnsafeReport
+
+    workbench = FakeWorkbench(scripted=[passing(junit(("[S1] adds", "passed")))])
+
+    def refuse(report_name):
+        raise UnsafeReport(f"the report at {report_name} is a link (refused)")
+    monkeypatch.setattr(workbench, "read_report", refuse)
+    result = run_unit_test_gate(workbench, plan)
+    assert not result.passed and "is a link (refused)" in result.summary
+
+
+def test_scan_refuses_an_unsafe_scanner_report(monkeypatch):
+    from aba.runtime import UnsafeReport
+    from aba.verify import FinalCheckError, run_output_scan
+
+    workbench = scan_workbench()
+
+    def refuse(report_name):
+        raise UnsafeReport(f"the report at {report_name} is a link (refused)")
+    monkeypatch.setattr(workbench, "read_report", refuse)
+    with pytest.raises(FinalCheckError, match="scanner report refused"):
+        run_output_scan(workbench)

@@ -1,10 +1,16 @@
-import pytest
+import os
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from aba.llm import (
     AgentInvocation,
     ClaudeOutputUnreadable,
+    ClaudeUnavailable,
     build_claude_command,
+    child_environment,
+    is_claude_signed_in,
     parse_claude_output,
 )
 
@@ -123,7 +129,6 @@ def test_unreadable_output_includes_stderr():
 
 
 def test_settings_inside_repo_refused(tmp_path, monkeypatch):
-    import subprocess
 
     from aba.llm import CliClaudeRunner
 
@@ -136,3 +141,43 @@ def test_settings_inside_repo_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("claude must not be started"))
     with pytest.raises(ValueError, match="outside"):
         CliClaudeRunner().run(invocation(working_directory=repo, settings_path=settings, instructions_path=instructions))
+
+
+# --- sign-in check ---
+
+
+def _auth_status(stdout: str):
+    return lambda *arguments, **options: subprocess.CompletedProcess(arguments[0], 0, stdout, "")
+
+
+def test_signed_in_reads_logged_in():
+    assert is_claude_signed_in(_auth_status('{"loggedIn": true, "email": "x"}')) is True
+    assert is_claude_signed_in(_auth_status('{"loggedIn": false}')) is False
+    assert is_claude_signed_in(_auth_status("not json")) is False
+    assert is_claude_signed_in(_auth_status("[]")) is False
+
+
+def test_signed_in_names_the_install_when_claude_is_missing():
+    def missing(*arguments, **options):
+        raise FileNotFoundError("claude")
+    with pytest.raises(ClaudeUnavailable, match="claude.com/claude-code"):
+        is_claude_signed_in(missing)
+
+
+def test_signed_in_check_sees_only_what_agents_see(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-for-agents")
+    seen = {}
+
+    def status(*arguments, **options):
+        seen.update(options["env"])
+        return subprocess.CompletedProcess(arguments[0], 0, '{"loggedIn": true}', "")
+    is_claude_signed_in(status)
+    assert "ANTHROPIC_API_KEY" not in seen
+    assert seen == child_environment(dict(os.environ))
+
+
+def test_signed_in_check_that_hangs_is_reported():
+    def hangs(*arguments, **options):
+        raise subprocess.TimeoutExpired(arguments[0], 10)
+    with pytest.raises(ClaudeUnavailable, match="didn't answer"):
+        is_claude_signed_in(hangs)

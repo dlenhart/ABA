@@ -123,6 +123,19 @@ class RunLock:
         self._handle = None
 
 
+def is_run_active(lock_path: Path) -> bool:
+    """Whether a run holds the lock right now. Read-only: never creates the lock file."""
+    if not lock_path.is_file():
+        return False
+    with lock_path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+
+
 # --- git repository ---
 # The only way the orchestrator runs git: integrity-checked and hardened against repo config.
 

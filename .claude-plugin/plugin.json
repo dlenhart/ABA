@@ -2,6 +2,18 @@
   "name": "aba",
   "version": "0.1.0",
   "description": "Plan an app with Claude, approve the plan, and ABA builds it with Claude Code agents in a code, review, QA loop.",
+  "author": {
+    "name": "Drew D. Lenhart",
+    "url": "https://github.com/dlenhart"
+  },
+  "homepage": "https://github.com/dlenhart/ABA",
+  "repository": "https://github.com/dlenhart/ABA",
   "license": "MIT",
-  "keywords": ["autonomous", "app-builder", "planning", "agents", "docker"]
+  "keywords": [
+    "autonomous",
+    "app-builder",
+    "planning",
+    "agents",
+    "docker"
+  ]
 }

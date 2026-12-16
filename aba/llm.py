@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -31,6 +32,30 @@ def child_environment(parent_environment: dict[str, str]) -> dict[str, str]:
         name: parent_environment[name] for name in PASSED_THROUGH_VARIABLES if name in parent_environment
     }
     return {**passed_through, **USAGE_LIMIT_WAIT_ENVIRONMENT}
+
+
+class ClaudeUnavailable(RuntimeError):
+    """Raised when the `claude` command isn't installed."""
+
+
+CLAUDE_INSTALL_URL = "https://claude.com/claude-code"
+
+
+def is_claude_signed_in(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> bool:
+    """Whether Claude Code has a login the agents can use. Reads local state only; spends no usage."""
+    try:
+        # The agents' own environment: a login that exists only in an environment variable (an API
+        # key, a setup token) doesn't reach them, so it mustn't count here either.
+        completed = run(["claude", "auth", "status", "--json"], capture_output=True, text=True, timeout=10,
+                        check=False, env=child_environment(dict(os.environ)))
+    except FileNotFoundError as error:
+        raise ClaudeUnavailable(f"Claude Code isn't installed: {CLAUDE_INSTALL_URL}") from error
+    except subprocess.TimeoutExpired as error:
+        raise ClaudeUnavailable("`claude auth status` didn't answer in 10 s; try it in a terminal") from error
+    try:
+        return json.loads(completed.stdout).get("loggedIn") is True
+    except (json.JSONDecodeError, AttributeError):
+        return False
 
 
 class ClaudeTimeout(RuntimeError):

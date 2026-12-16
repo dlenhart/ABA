@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from aba.llm import parse_claude_output
-from aba.observability import CallLog, CallRecord, record_from_result, render_run_summary, summarize
+from aba.observability import (
+    BuildStatus, CallLog, CallRecord, describe_build_status, record_from_result, render_run_summary, summarize,
+)
 
 
 # --- call log ---
@@ -118,3 +120,120 @@ def test_round_records_parse_driver_findings(tmp_path):
         (0, "final-check", "final_check_failed"), (1, "coder", "coder_ready"),
         (1, "reviewer", "review_failed"), (2, "coder", "step_failed")]
     assert records[1].reason == "unit tests: 3 ran" and records[1].final_message == "STATUS: READY\nDid it."
+
+
+# --- build status ---
+
+
+@pytest.fixture()
+def approved_repo(tmp_path):
+    from tests.helpers import approve_plan, copy_valid_plan_repo
+
+    repo = copy_valid_plan_repo(tmp_path / "repo")
+    approve_plan(repo)
+    return repo
+
+
+def _save_state(repo, **statuses):
+    from aba.plan import load_plan
+    from aba.run_state import ItemState, ItemStatus, new_run_state, save_run_state
+
+    state = new_run_state(load_plan(repo), "run-1")
+    items = {item_id: ItemState(status=ItemStatus(status), blocked_reason="round limit" if status == "blocked" else None)
+             for item_id, status in statuses.items()}
+    state = state.model_copy(update={"items": {**state.items, **items}})
+    save_run_state(repo, state)
+    return state
+
+
+def test_status_running_wins(approved_repo):
+    assert describe_build_status(approved_repo, is_running=True)[0] is BuildStatus.RUNNING
+
+
+def test_status_not_approved(tmp_path):
+    from tests.helpers import copy_valid_plan_repo
+
+    status, text = describe_build_status(copy_valid_plan_repo(tmp_path / "repo"), is_running=False)
+    assert status is BuildStatus.NOT_APPROVED and "aba approve . --commit" in text
+
+
+def test_status_changed_since_approval(approved_repo):
+    (approved_repo / "docs/product/spec.md").write_text("# changed\n")
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.CHANGED_SINCE_APPROVAL and "approve it again" in text
+
+
+def test_status_not_started(approved_repo):
+    assert describe_build_status(approved_repo, is_running=False)[0] is BuildStatus.NOT_STARTED
+
+
+def test_status_blocked_names_the_item_and_reason(approved_repo):
+    _save_state(approved_repo, I1="done", I2="blocked")
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.BLOCKED
+    assert "Blocked on I2" in text and "aba unblock . I2" in text and "I2         blocked: round limit" in text
+
+
+def test_status_cut_off(approved_repo):
+    from aba.policy_gate import Role
+    from aba.run_state import StepMarker, save_run_state
+
+    state = _save_state(approved_repo, I1="coding")
+    save_run_state(approved_repo, state.model_copy(update={"in_progress": StepMarker(item_id="I1", round=1, role=Role.CODER)}))
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.CUT_OFF and "partway through I1 round 1" in text
+
+
+def test_status_done_and_stopped(approved_repo):
+    _save_state(approved_repo, I1="done", I2="done", final="done")
+    assert describe_build_status(approved_repo, is_running=False)[0] is BuildStatus.DONE
+    _save_state(approved_repo, I1="done", I2="qa")
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.STOPPED and "aba run ." in text
+
+
+def test_status_first_line_names_the_status_and_lists_report_files(approved_repo):
+    _save_state(approved_repo, I1="done", I2="done", final="done")
+    (approved_repo / "aba/REPORT.md").write_text("# Report\n")
+    _, text = describe_build_status(approved_repo, is_running=False, shown_repo="../recipes")
+    lines = text.splitlines()
+    assert lines[0] == "status: done"
+    assert "`aba start ../recipes`" in lines[1]
+    assert lines[-1] == "Files: aba/REPORT.md"
+
+
+def test_status_after_the_plan_gained_an_item_is_not_done(approved_repo):
+    from tests.helpers import approve_plan, edit_plan
+
+    _save_state(approved_repo, I1="done", I2="done", final="done")
+
+    def add_item(document):
+        document["items"].append({"id": "I9", "title": "More", "description": "More.", "acceptance": ["S9"]})
+        document["scenarios"].append({"id": "S9", "description": "More", "steps": ["Do"], "expected": "Done"})
+    edit_plan(approved_repo, add_item)
+    approve_plan(approved_repo)
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.STOPPED
+    assert "gained items" in text and "I9         pending (added to the plan)" in text
+
+
+def test_status_when_the_plan_dropped_an_item(approved_repo):
+    from tests.helpers import approve_plan, edit_plan
+
+    _save_state(approved_repo, I1="done", I2="done")
+
+    def drop_item(document):
+        document["items"] = [item for item in document["items"] if item["id"] != "I2"]
+        document["scenarios"] = [scenario for scenario in document["scenarios"] if scenario["id"] != "S2"]
+    edit_plan(approved_repo, drop_item)
+    approve_plan(approved_repo)
+    status, text = describe_build_status(approved_repo, is_running=False)
+    assert status is BuildStatus.PLAN_DROPPED_ITEMS and "no longer has I2" in text
+
+
+def test_unreadable_state_is_a_plain_refusal(approved_repo):
+    from aba.observability import RunStateUnreadable
+
+    (approved_repo / "aba/state.json").write_text("{not json")
+    with pytest.raises(RunStateUnreadable, match="aba/state.json can't be read"):
+        describe_build_status(approved_repo, is_running=False)

@@ -3,11 +3,18 @@ name = "aba"
 version = "0.1.0"
 description = "App Builder Automation: builds approved app plans with Claude Code agents in a code, review, QA loop."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Drew D. Lenhart" }]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2",
     "pyyaml>=6",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dlenhart/ABA"
+Issues = "https://github.com/dlenhart/ABA/issues"
 
 [project.scripts]
 aba = "aba.cli:main"

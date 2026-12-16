@@ -8,9 +8,10 @@ plans ABA builds. `README.md` explains both; read it first.
 
 - Prerequisites: uv (`brew install uv`), Docker Desktop with Compose 2.24 or newer, Claude Code
   signed in. macOS only for now.
-- `uv sync`, then `uv tool install --editable .` to put `aba` on the PATH.
-- If any of these is missing when the user needs it, say what's missing and give them the exact
-  command to run; don't work around it.
+- `scripts/install.sh` installs `aba` (editable from this checkout) and ends with `aba doctor`,
+  which checks the rest and names the fix for anything missing. `uv sync` sets up the tests.
+- When something is missing, run `aba doctor` and give the user the exact fix it names (or ask
+  them to run `scripts/install.sh`); don't work around it.
 - To load the plugin from this checkout: `claude --plugin-dir <this folder>`, and `/reload-plugins`
   after editing a skill.
 
@@ -45,7 +46,8 @@ Ask the user before running anything that spends Claude usage, and use Sonnet fo
 - `skills/plan/` is `/aba:plan`. `architecture.md` is the architecture method it follows, adapted
   from the `plan-architecture` skill and maintained here on its own. `templates/` holds the
   acceptance runner configurations the skill fills in; every `{{PLACEHOLDER}}` in them must be
-  documented in `SKILL.md` (a test checks).
+  documented in `SKILL.md` (a test checks). `build.md` is how a build is started and watched,
+  shared with `skills/resume/` (`/aba:resume`): change it in one place.
 - Skill text refers to plugin files as `${CLAUDE_PLUGIN_ROOT}/...` or by relative link: plugin
   files are copied to Claude's plugin cache on install, so never use a path into this checkout.
 - `plugin.json`'s version matches `pyproject.toml`'s (a test checks): the skills and the `aba`

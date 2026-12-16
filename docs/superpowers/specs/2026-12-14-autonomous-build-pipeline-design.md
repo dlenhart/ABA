@@ -283,6 +283,11 @@ true && rm …`). Every one must be refused. The suite runs before each release 
 - One workbench per run, named from the repo (e.g. `aba-<repo-slug>-workbench`); that exact name is
   what the Bash allow rule permits.
 
+*Added in Plan 8:* the workbench drops every Linux capability and adds back only what builds as
+root need (`CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID NET_BIND_SERVICE`; no `NET_RAW`), and
+every ABA container runs with `no-new-privileges`. ABA reads reports from the shared reports folder
+with `O_NOFOLLOW` and only as regular files, so a link planted there can't make it read a host file.
+
 ### Backing services
 
 *Settled in Plan 3:* names derive from the workbench name: `aba-<slug>-net`, `aba-<slug>-postgres`,
@@ -298,6 +303,10 @@ images) on a private Docker network shared only with the workbench, and passes c
 (`DATABASE_URL`, `REDIS_URL`). Each run gets its own network and named volumes; `aba` stops them when
 the run ends. Example: building a recipe app is two containers, the workbench (where the web app is
 built and run for QA) and Postgres. A Redis-heavy app swaps Postgres for Redis, or uses both.
+
+*Added in Plan 8:* the app connects to Postgres as `app`, a role with no superuser rights that owns
+the `app` database and its `public` schema; ABA uses the superuser only to set that role up, and the
+superuser's password stays in the credentials file (created `0600` from the start).
 
 ### CLAUDE.md in ABA runs
 

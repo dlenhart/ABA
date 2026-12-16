@@ -39,9 +39,22 @@ def test_every_placeholder_is_documented_in_the_skill():
 
 
 def test_skill_links_resolve():
-    for skill_file in (PLAN_SKILL / "SKILL.md", PLAN_SKILL / "architecture.md"):
-        for link in re.findall(r"\]\(([^)#]+)\)", skill_file.read_text()):
-            assert (skill_file.parent / link).is_file(), f"{skill_file.name} links to missing {link}"
+    for skill_file in (ROOT / "skills").glob("*/*.md"):
+        text = skill_file.read_text()
+        for link in re.findall(r"\]\(([^)#]+)\)", text):
+            assert (skill_file.parent / link).is_file(), f"{skill_file} links to missing {link}"
+        for plugin_path in re.findall(r"\$\{CLAUDE_PLUGIN_ROOT\}/([\w./-]+)", text):
+            assert (ROOT / plugin_path).exists(), f"{skill_file} names missing {plugin_path}"
+
+
+def test_both_skills_share_one_build_procedure():
+    resume = (ROOT / "skills" / "resume" / "SKILL.md").read_text()
+    plan = (PLAN_SKILL / "SKILL.md").read_text()
+    assert "${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md" in resume
+    assert "[build.md](build.md)" in plan
+    build = (PLAN_SKILL / "build.md").read_text()
+    for marker in ("run_in_background", "| Exit | Meaning |"):  # the run steps and exit table live only in build.md
+        assert marker in build and marker not in plan and marker not in resume
 
 
 def test_playwright_template_honors_the_contract():

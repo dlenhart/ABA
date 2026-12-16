@@ -1,4 +1,5 @@
 import pytest
+import secrets
 
 from aba.runtime import CliDockerClient, PLAYWRIGHT_VERSION, image_recipe
 
@@ -49,11 +50,33 @@ from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, run_git
 
 def test_postgres_and_redis_become_healthy_and_stop():
     docker = CliDockerClient()
-    manager = ServiceManager(docker, "aba-dockertest-workbench", {"POSTGRES_PASSWORD": "test-password"})
+    credentials = {"POSTGRES_PASSWORD": "test-password", "POSTGRES_APP_PASSWORD": "test-app-password-0123"}
+    manager = ServiceManager(docker, "aba-dockertest-workbench", credentials)
     try:
         manager.ensure_network()
         environment = manager.start((Service(name="postgres", version="16"), Service(name="redis", version="7")))
-        assert environment["DATABASE_URL"].startswith("postgresql://aba:test-password@aba-dockertest-postgres")
+        assert environment["DATABASE_URL"].startswith("postgresql://app:test-app-password-0123@aba-dockertest-postgres")
+        # The app's role, connecting the way the app does (over the network, so the password is
+        # checked): not a superuser, and it can create tables in its database.
+        as_app = ["docker", "run", "--rm", "--network", "aba-dockertest-net", "postgres:16",
+                  "psql", environment["DATABASE_URL"], "-tA", "-v", "ON_ERROR_STOP=1", "-c"]
+        wrong_password = subprocess.run(
+            ["docker", "run", "--rm", "--network", "aba-dockertest-net", "postgres:16", "psql",
+             environment["DATABASE_URL"].replace("test-app-password-0123", "wrong"), "-c", "SELECT 1"],
+            capture_output=True, text=True)
+        assert wrong_password.returncode != 0 and "password authentication failed" in wrong_password.stderr
+        is_superuser = subprocess.run([*as_app, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"],
+                                      capture_output=True, text=True)
+        assert is_superuser.stdout.strip() == "f", is_superuser.stderr
+        table = f"recipes_{secrets.token_hex(4)}"  # the volume outlives the test, by design
+        created = subprocess.run([*as_app, f"CREATE TABLE {table} (title text); DROP TABLE {table}"],
+                                 capture_output=True, text=True)
+        assert created.returncode == 0, created.stderr
+        program = subprocess.run([*as_app, "COPY (SELECT 1) TO PROGRAM 'true'"], capture_output=True, text=True)
+        assert program.returncode != 0 and "permission denied" in program.stderr.lower()
+        # A second start (the volume and the role exist) still works.
+        manager.stop_all()
+        manager.start((Service(name="postgres", version="16"),))
     finally:
         manager.stop_all()
         manager.remove_network()
@@ -182,11 +205,16 @@ def real_workbench(repo, tmp_path):
         yield workbench, control
 
 
+# A fake AWS key for the scanners to find, assembled at run time so the repo itself holds no
+# secret-shaped string for other scanners (GitHub's, a contributor's) to flag.
+PLANTED_FAKE_KEY = "AKIA" + "QWERTYUIOPASDFGH"
+
+
 def test_scanners_find_planted_secret_despite_suppressions(tmp_path):
     from aba.verify import run_output_scan
 
     def plant(repo):
-        (repo / "config.py").write_text('aws_key = "AKIAQWERTYUIOPASDFGH"\n')
+        (repo / "config.py").write_text(f'aws_key = "{PLANTED_FAKE_KEY}"\n')
         (repo / ".gitleaksignore").write_text("config.py:aws-access-token:1\n")
         (repo / "tool.py").write_text("import subprocess\ndef run(c):\n    subprocess.call(c, shell=True)  # nosemgrep\n")
         shell = "import subprocess\ndef run(c):\n    subprocess.call(c, shell=True)\n"
@@ -203,7 +231,7 @@ def test_scanners_find_planted_secret_despite_suppressions(tmp_path):
     assert "config.py:1 aws-access-token" in result.gate.details
     assert "tool.py:3" in result.gate.details and "subprocess-shell-true" in result.gate.details
     assert "vendor/hidden.py:3" in result.gate.details and "lib/quiet.py:3" in result.gate.details
-    assert "AKIAQWERTYUIOPASDFGH" not in result.gate.details
+    assert PLANTED_FAKE_KEY not in result.gate.details
 
 
 def final_check_for(repo, tmp_path):
@@ -242,3 +270,27 @@ def test_final_check_fails_for_privileged_compose(tmp_path):
     packaged = dict(result.sections)["packaged run"]
     assert not packaged.passed and "services.web.privileged is not allowed" in packaged.details
     assert leftovers(project) == ""
+
+
+def _capabilities(workbench) -> tuple[int, str]:
+    status = workbench.execute("grep -E '^(CapEff|NoNewPrivs):' /proc/self/status", {}, 30).output_tail
+    fields = dict(line.split(":\t") for line in status.strip().splitlines())
+    return int(fields["CapEff"], 16), fields["NoNewPrivs"].strip()
+
+
+def test_workbench_has_only_the_allowed_capabilities(alpine_workbench):
+    workbench, _ = alpine_workbench
+    effective, no_new_privileges = _capabilities(workbench)
+    # Linux capability numbers: CHOWN 0, DAC_OVERRIDE 1, FOWNER 3, FSETID 4, KILL 5, SETGID 6, SETUID 7,
+    # NET_BIND_SERVICE 10. The whole mask is compared, so nothing else (NET_RAW 13, ...) is there.
+    assert effective == sum(1 << bit for bit in (0, 1, 3, 4, 5, 6, 7, 10))
+    assert no_new_privileges == "1"
+
+
+def test_workbench_root_can_still_chown_and_kill(alpine_workbench):
+    workbench, _ = alpine_workbench
+    # KILL is what lets root stop a process owned by another user (quiesce does this).
+    result = workbench.execute("touch /tmp/owned && chown 1000:1000 /tmp/owned && "
+                               "su -s /bin/sh nobody -c 'sleep 60' & sleep 0.5; "
+                               "kill $(pgrep -u nobody sleep) && echo killed", {}, 30)
+    assert result.exit_code == 0 and "killed" in result.output_tail

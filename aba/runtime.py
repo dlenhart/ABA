@@ -1,13 +1,17 @@
 """Stage 4, runtime: the workbench port and its Docker adapter, read-only mounts, the image recipe,
 backing services, and the session that starts and tears all of it down."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,7 +56,8 @@ class Workbench(Protocol):
         """Run a shell command in the repo mount; never raises for a failing command."""
 
     def read_report(self, report_name: str) -> str | None:
-        """Text of `<REPORTS_MOUNT>/<report_name>`, or None if absent."""
+        """Text of `<REPORTS_MOUNT>/<report_name>`, or None if absent. Raises `UnsafeReport` for
+        anything but a regular file (a link could point at any file on the host)."""
 
     def clear_report(self, report_name: str) -> None:
         """Delete `<REPORTS_MOUNT>/<report_name>` if present."""
@@ -66,6 +71,21 @@ class Workbench(Protocol):
 
 class WorkbenchUnavailable(RuntimeError):
     """Raised when the workbench container is missing, stopped, or Docker can't be reached."""
+
+
+# Far above any real JUnit or scanner report.
+MAX_REPORT_BYTES = 64 * 2**20
+
+
+def _require_report_name(report_name: str) -> None:
+    if "/" in report_name or report_name in ("", ".", ".."):
+        raise ValueError(f"not a report name: {report_name!r}")
+
+
+class UnsafeReport(ValueError):
+    """Raised for a report that isn't a regular file. The reports folder is writable from inside
+    the workbench, and ABA reads it on the host: a link there could point at any file on the Mac,
+    whose contents would then reach the agents in their feedback."""
 
 
 def repo_identity(repo_root: Path) -> str:
@@ -153,7 +173,9 @@ def _require_mountable_repo(repo_root: Path) -> Path:
 # Port over the `docker` CLI. ABA, never an agent, makes every Docker call.
 
 _PASSED_THROUGH = ("HOME", "PATH", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
-_DAEMON_UNREACHABLE = "Cannot connect to the Docker daemon"
+# Docker's CLI says this two ways: a socket file with nothing listening, or no socket file at all
+# (Docker Desktop quit).
+_DAEMON_UNREACHABLE = re.compile(r"Cannot connect to the Docker daemon|failed to connect to the docker API")
 
 
 class DockerUnavailable(RuntimeError):
@@ -199,7 +221,7 @@ class CliDockerClient:
             )
         except subprocess.TimeoutExpired as error:
             return DockerResult(124, _text(error.stdout), _text(error.stderr), timed_out=True)
-        if completed.returncode != 0 and _DAEMON_UNREACHABLE in completed.stderr:
+        if completed.returncode != 0 and _DAEMON_UNREACHABLE.search(completed.stderr):
             raise DockerUnavailable(completed.stderr.strip())
         return DockerResult(completed.returncode, completed.stdout, completed.stderr, timed_out=False)
 
@@ -285,14 +307,40 @@ def image_recipe(repo_root: Path) -> ImageRecipe:
     return ImageRecipe(dockerfile=dockerfile, tag=f"{IMAGE_REPOSITORY}:{digest}")
 
 
+def build_base_image(docker: DockerClient) -> str:
+    """Build ABA's base workbench image ahead of a first run (an app's own additions build on top of
+    it from Docker's cache). Returns its tag; does nothing when it is already there."""
+    with tempfile.TemporaryDirectory() as no_app:
+        recipe = image_recipe(Path(no_app))
+    _build_image_unless_present(docker, recipe)
+    return recipe.tag
+
+
+def _build_image_unless_present(docker: DockerClient, recipe: ImageRecipe) -> None:
+    if docker.run(["image", "inspect", recipe.tag], 60).succeeded:
+        return
+    build = docker.run(["build", "-t", recipe.tag, "-"], IMAGE_BUILD_TIMEOUT_SECONDS, stdin=recipe.dockerfile)
+    if not build.succeeded:
+        raise WorkbenchBuildFailed(f"building the workbench image failed:\n{build.stderr[-3000:]}")
+
+
 # --- backing services ---
 # Postgres and Redis run as their own containers on a private network that only ABA's containers
 # join. They publish no ports to the host. Data lives in named volumes so it survives between runs.
 
 SERVICE_STARTUP_TIMEOUT_SECONDS = 60
+# The superuser: ABA uses it only to set up the app's role; its password never leaves the
+# credentials file. The app (and so the agents) connect as APP_ROLE, which has no superuser rights
+# (a superuser can run programs in the service container with `COPY ... TO PROGRAM`).
 POSTGRES_USER = "aba"
 POSTGRES_DATABASE = "app"
+APP_ROLE = "app"
 _CREDENTIALS_FILE_MODE = 0o600
+_GENERATED_CREDENTIALS = ("POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD")
+# What `secrets.token_urlsafe` makes; checked before a password goes into SQL text.
+_PASSWORD_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+# No process in an ABA container may gain privileges through a setuid program.
+NO_NEW_PRIVILEGES = ("--security-opt", "no-new-privileges")
 
 
 class ServiceFailedToStart(RuntimeError):
@@ -311,14 +359,31 @@ def load_or_create_credentials(credentials_path: Path, repo_root: Path) -> dict[
     """Read the repo's service credentials, generating them on first use. Never inside the repo."""
     if credentials_path.resolve().is_relative_to(repo_root.resolve()):
         raise ValueError(f"service credentials must live outside the repo: {credentials_path}")
+    if credentials_path.is_symlink():
+        raise ValueError(f"service credentials must be a regular file, not a link: {credentials_path}")
+    credentials: dict[str, str] = {}
     if credentials_path.is_file():
         pairs = (line.split("=", 1) for line in credentials_path.read_text().splitlines() if "=" in line)
-        return {key: value for key, value in pairs}
-    credentials = {"POSTGRES_PASSWORD": secrets.token_urlsafe(24)}
-    credentials_path.parent.mkdir(parents=True, exist_ok=True)
-    credentials_path.write_text("".join(f"{key}={value}\n" for key, value in credentials.items()))
-    credentials_path.chmod(_CREDENTIALS_FILE_MODE)
+        credentials = {key: value for key, value in pairs}
+    missing = {key: secrets.token_urlsafe(24) for key in _GENERATED_CREDENTIALS if key not in credentials}
+    credentials = {**credentials, **missing}
+    if missing or not credentials_path.is_file() or stat.S_IMODE(credentials_path.stat().st_mode) != _CREDENTIALS_FILE_MODE:
+        _write_private_file(credentials_path, "".join(f"{key}={value}\n" for key, value in credentials.items()))
     return credentials
+
+
+def _write_private_file(path: Path, text: str) -> None:
+    """Write `text` to `path` with mode 0600 from the first byte, replacing it atomically: a reader
+    never sees a half-written file, and no one else can ever read it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")  # created 0600
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
+            temporary_file.write(text)
+        os.replace(temporary_name, path)
+    except BaseException:
+        Path(temporary_name).unlink(missing_ok=True)
+        raise
 
 
 class ServiceManager:
@@ -346,6 +411,8 @@ class ServiceManager:
             self._docker.run(["rm", "-f", container], 60)
             _require(self._docker.run(self._run_arguments(service, container), 300), f"start {service.name}")
             self._wait_until_healthy(service.name, container)
+            if service.name == "postgres":
+                self._set_up_app_role(container)
             environment.update(self._connection_environment(service.name, container))
         return environment
 
@@ -363,19 +430,21 @@ class ServiceManager:
             # Postgres 18 moved its data directory up one level; mounting the old path would leave
             # data in an anonymous volume that isn't kept.
             data_path = "/var/lib/postgresql" if major >= 18 else "/var/lib/postgresql/data"
-            return ["run", "-d", "--name", container, "--network", self.network,
+            return ["run", "-d", "--name", container, "--network", self.network, *NO_NEW_PRIVILEGES,
                     "-v", f"{volume}:{data_path}",
                     "-e", f"POSTGRES_USER={POSTGRES_USER}",
                     "-e", f"POSTGRES_PASSWORD={self._credentials['POSTGRES_PASSWORD']}",
                     "-e", f"POSTGRES_DB={POSTGRES_DATABASE}",
                     f"postgres:{service.version}"]
         if service.name == "redis":
-            return ["run", "-d", "--name", container, "--network", self.network,
+            return ["run", "-d", "--name", container, "--network", self.network, *NO_NEW_PRIVILEGES,
                     "-v", f"{volume}:/data", f"redis:{service.version}"]
         raise ValueError(f"unsupported service {service.name!r}")
 
     def _wait_until_healthy(self, service_name: str, container: str) -> None:
-        check = (["exec", container, "pg_isready", "-U", POSTGRES_USER, "-d", POSTGRES_DATABASE]
+        # Over TCP: on first start, Postgres's setup runs a temporary server that only answers on its
+        # local socket, before the database exists.
+        check = (["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DATABASE]
                  if service_name == "postgres" else ["exec", container, "redis-cli", "ping"])
         deadline = time.monotonic() + SERVICE_STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
@@ -384,10 +453,33 @@ class ServiceManager:
             self._sleep(1)
         raise ServiceFailedToStart(f"{service_name} ({container}) not healthy after {SERVICE_STARTUP_TIMEOUT_SECONDS}s")
 
+    def _set_up_app_role(self, container: str) -> None:
+        """Create (or update) the app's role and give it the database. Safe to repeat: the password
+        is set every time, so it follows the credentials file."""
+        password = self._credentials["POSTGRES_APP_PASSWORD"]
+        if not _PASSWORD_PATTERN.fullmatch(password):
+            raise ValueError("the Postgres app password in the credentials file has unexpected characters")
+        statements = (
+            f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{APP_ROLE}') "
+            f"THEN CREATE ROLE {APP_ROLE}; END IF; END $$;",
+            f"ALTER ROLE {APP_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}';",
+            f"ALTER DATABASE {POSTGRES_DATABASE} OWNER TO {APP_ROLE};",
+            f"ALTER SCHEMA public OWNER TO {APP_ROLE};",
+        )
+        # As the superuser, with no password: the official image trusts connections from inside its
+        # own container (`host all all 127.0.0.1/32 trust`). The SQL goes in on stdin, so the app's
+        # password never appears in a process list.
+        command = ["exec", "-i", container, "psql", "-h", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DATABASE,
+                   "-v", "ON_ERROR_STOP=1", "-q", "-f", "-"]
+        result = self._docker.run(command, 60, stdin="\n".join(statements) + "\n")
+        if not result.succeeded:
+            raise ServiceFailedToStart(f"postgres ({container}): setting up the app role failed: "
+                                       f"{result.stderr.strip()[-500:]}")
+
     def _connection_environment(self, service_name: str, container: str) -> dict[str, str]:
         if service_name == "postgres":
-            password = self._credentials["POSTGRES_PASSWORD"]
-            return {"DATABASE_URL": f"postgresql://{POSTGRES_USER}:{password}@{container}:5432/{POSTGRES_DATABASE}"}
+            password = self._credentials["POSTGRES_APP_PASSWORD"]
+            return {"DATABASE_URL": f"postgresql://{APP_ROLE}:{password}@{container}:5432/{POSTGRES_DATABASE}"}
         return {"REDIS_URL": f"redis://{container}:6379/0"}
 
 
@@ -404,6 +496,18 @@ OUTPUT_TAIL_CHARACTERS = 4000
 # instead of taking Docker Desktop's VM down with it.
 WORKBENCH_PIDS_LIMIT = 4096
 WORKBENCH_MEMORY = "8g"
+# The workbench runs as root (builds install packages and own files), so its power is cut down by
+# capability instead: every capability is dropped, and only these, which builds as root need, are
+# given back. An allowlist, so a capability a future Docker adds to its defaults doesn't reach agents.
+# Left out of Docker's defaults: NET_RAW (raw sockets, spoofing), MKNOD, SYS_CHROOT, SETPCAP,
+# SETFCAP, AUDIT_WRITE.
+WORKBENCH_CAPABILITIES: tuple[str, ...] = (
+    "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID",  # installing packages, owning and moving files
+    "KILL",                                        # quiescing: stopping what agents and tests left running
+    "SETGID", "SETUID",                            # tools that drop to another user (apt's _apt)
+    "NET_BIND_SERVICE",                            # an app listening on a port below 1024
+)
+
 QUIESCE_TIMEOUT_SECONDS = 10
 _CONTAINER_GONE = ("No such container", "is not running")
 
@@ -449,6 +553,8 @@ class DockerWorkbench:
         arguments = ["run", "-d", "--init", "--name", self.name, "--network", self._network, "-w", WORKBENCH_REPO_MOUNT,
                      "--user", "0:0", "--no-healthcheck", "--entrypoint", "sleep",
                      "--pids-limit", str(WORKBENCH_PIDS_LIMIT), "--memory", WORKBENCH_MEMORY,
+                     *NO_NEW_PRIVILEGES, "--cap-drop", "ALL",
+                     *(argument for capability in WORKBENCH_CAPABILITIES for argument in ("--cap-add", capability)),
                      *workbench_mount_arguments(self._repo_root),
                      "--mount", f"type=bind,src={self._reports},dst={REPORTS_MOUNT}"]
         for key, value in sorted(self._environment.items()):
@@ -507,11 +613,39 @@ class DockerWorkbench:
             time.sleep(0.5)
 
     def read_report(self, report_name: str) -> str | None:
-        path = self._reports / report_name
-        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+        _require_report_name(report_name)
+        try:
+            # O_NOFOLLOW: a link is refused, not followed. O_NONBLOCK: a named pipe can't hang the read.
+            descriptor = os.open(self._reports / report_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            # Whatever a test left there (a link, a socket, an unreadable file) fails the gate; it
+            # must never crash the run.
+            reason = "is a link" if error.errno == errno.ELOOP else f"can't be read ({error.strerror})"
+            raise UnsafeReport(f"the report at {report_name} {reason} (refused)") from error
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            os.close(descriptor)
+            raise UnsafeReport(f"the report at {report_name} isn't a regular file (refused)")
+        with os.fdopen(descriptor, "rb") as report:
+            # The read happens on the host: a sparse 64 GB file costs a test nothing to make.
+            if status.st_size > MAX_REPORT_BYTES:
+                raise UnsafeReport(f"the report at {report_name} is larger than {MAX_REPORT_BYTES // 2**20} MiB (refused)")
+            data = report.read(MAX_REPORT_BYTES + 1)
+            if len(data) > MAX_REPORT_BYTES:
+                raise UnsafeReport(f"the report at {report_name} is larger than {MAX_REPORT_BYTES // 2**20} MiB (refused)")
+            return data.decode("utf-8", errors="replace")
 
     def clear_report(self, report_name: str) -> None:
-        (self._reports / report_name).unlink(missing_ok=True)
+        """Remove whatever is at the report's name, so the next test run starts clean. A folder a
+        test left there is removed too (`rmtree` doesn't follow links)."""
+        _require_report_name(report_name)
+        path = self._reports / report_name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+            return
+        path.unlink(missing_ok=True)
 
     def _raise_if_gone(self, result: DockerResult) -> None:
         """A command's own output can say "is not running" (e.g. a failing test about Redis), so
@@ -565,10 +699,7 @@ class WorkbenchSession:
 
     def _ensure_image(self) -> str:
         recipe = image_recipe(self._repo_root)
-        if not self._docker.run(["image", "inspect", recipe.tag], 60).succeeded:
-            build = self._docker.run(["build", "-t", recipe.tag, "-"], IMAGE_BUILD_TIMEOUT_SECONDS, stdin=recipe.dockerfile)
-            if not build.succeeded:
-                raise WorkbenchBuildFailed(f"building the workbench image failed:\n{build.stderr[-3000:]}")
+        _build_image_unless_present(self._docker, recipe)
         self._remove_previous_image(recipe.tag)
         return recipe.tag
 
@@ -602,6 +733,18 @@ class WorkbenchSession:
 
 COMPOSE_FILE = "docker-compose.yml"
 MINIMUM_COMPOSE_VERSION = (2, 24)  # `!reset`, used to strip host ports in the final pass
+
+
+def require_compose_version(docker: DockerClient) -> str:
+    """The Compose version, refusing one older than ABA needs."""
+    result = docker.run(["compose", "version", "--short"], 30)
+    match = re.match(r"v?(\d+)\.(\d+)", result.stdout.strip())
+    if not result.succeeded or match is None:
+        raise ComposeUnavailable(f"docker compose is not available: {result.stderr.strip()[-500:]}")
+    if (int(match.group(1)), int(match.group(2))) < MINIMUM_COMPOSE_VERSION:
+        raise ComposeUnavailable(f"docker compose {result.stdout.strip()} is older than "
+                                 f"{'.'.join(map(str, MINIMUM_COMPOSE_VERSION))}")
+    return result.stdout.strip()
 
 
 class ComposeInvalid(RuntimeError):
@@ -646,17 +789,12 @@ class ComposeStack:
         return self._repo_root / COMPOSE_FILE
 
     def require_compose(self) -> None:
-        result = self._docker.run(["compose", "version", "--short"], 30)
-        match = re.match(r"v?(\d+)\.(\d+)", result.stdout.strip())
-        if not result.succeeded or match is None:
-            raise ComposeUnavailable(f"docker compose is not available: {result.stderr.strip()[-500:]}")
-        if (int(match.group(1)), int(match.group(2))) < MINIMUM_COMPOSE_VERSION:
-            raise ComposeUnavailable(f"docker compose {result.stdout.strip()} is older than "
-                                     f"{'.'.join(map(str, MINIMUM_COMPOSE_VERSION))}")
+        require_compose_version(self._docker)
 
     def resolved_config(self) -> dict:
         """The fully resolved model (includes, extends, interpolation, absolute paths), with env
         files left as paths so they can be checked."""
+        self._require_regular_host_files()
         result = self._docker.run([*self._base(with_override=False), "config", "--format", "json",
                                    "--no-env-resolution"], 120)
         if not result.succeeded:
@@ -676,11 +814,25 @@ class ComposeStack:
         self._override_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def up(self, timeout_seconds: int) -> DockerResult:
+        self._require_regular_host_files()
         return self._docker.run([*self._base(), "up", "--build", "-d", "--wait", "--wait-timeout",
                                  str(timeout_seconds)], timeout_seconds + 600)
 
     def build(self, timeout_seconds: int) -> DockerResult:
+        self._require_regular_host_files()
         return self._docker.run([*self._base(), "build"], timeout_seconds)
+
+    def _require_regular_host_files(self) -> None:
+        """Compose reads the compose file and the repo's `.env` on the host, following links: an
+        agent could point them at any file on the Mac (credentials, keys) and have its values
+        interpolated into the app or echoed in an error. Both must be plain files in the repo.
+        (Teardown skips this check, so a broken stack can always be removed.)"""
+        for name in (COMPOSE_FILE, ".env"):
+            path = self._repo_root / name
+            if path.is_symlink():
+                raise ComposeInvalid(f"{name} is a link; ABA reads it on the host, so it must be a regular file")
+            if path.exists() and not path.is_file():
+                raise ComposeInvalid(f"{name} isn't a regular file")
 
     def connect(self, workbench_name: str, service: str) -> None:
         """Attach the workbench to every network the service's container is on."""

@@ -6,6 +6,7 @@ import pytest
 from pathlib import Path
 
 import aba.cli as cli
+from aba.llm import ClaudeUnavailable
 from aba.orchestrator import DirtyWorkingTree, RunOutcome
 from aba.plan import PlanNotApproved, load_plan, require_approved_plan
 from aba.runtime import DockerResult, DockerUnavailable
@@ -325,3 +326,157 @@ def test_approve_commit_commits_an_already_approved_plan(planned_repo, capsys):
     assert cli.main(["approve", str(planned_repo), "--yes", "--commit"]) == 0
     assert "Committed." in capsys.readouterr().out
     assert run_git(planned_repo, "status", "--porcelain") == ""
+
+
+# --- doctor ---
+
+
+class DoctorDocker:
+    """Docker for `aba doctor`: `failure` is raised on every call; otherwise version answers succeed."""
+
+    failure: BaseException | None = None
+    compose_version = "5.1.1\n"
+    builds: list = []
+
+    def __init__(self, environment=None):
+        pass
+
+    def run(self, arguments, timeout_seconds, stdin=None):
+        if DoctorDocker.failure is not None:
+            raise DoctorDocker.failure
+        if arguments[0] == "version":
+            return DockerResult(0, "29.3.1\n", "", False)
+        if arguments[:2] == ["compose", "version"]:
+            return DockerResult(0, DoctorDocker.compose_version, "", False)
+        if arguments[:2] == ["image", "inspect"]:
+            return DockerResult(1, "", "No such image", False)
+        DoctorDocker.builds.append(arguments)
+        return DockerResult(0, "", "", False)
+
+
+@pytest.fixture()
+def doctor(monkeypatch):
+    DoctorDocker.failure, DoctorDocker.compose_version, DoctorDocker.builds = None, "5.1.1\n", []
+    monkeypatch.setattr(cli, "CliDockerClient", DoctorDocker)
+    monkeypatch.setattr(cli, "is_claude_signed_in", lambda: True)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    return monkeypatch
+
+
+def test_doctor_ready(doctor, capsys):
+    assert cli.main(["doctor"]) == 0
+    output = capsys.readouterr().out
+    assert f"ABA {cli.aba_version()} is ready." in output
+    assert "ok      Docker Compose: 5.1.1" in output and DoctorDocker.builds == []
+
+
+def test_doctor_docker_not_running(doctor, capsys):
+    DoctorDocker.failure = DockerUnavailable("Cannot connect to the Docker daemon")
+    assert cli.main(["doctor"]) == 1
+    output = capsys.readouterr().out
+    assert "Docker: start Docker Desktop" in output
+    assert "Docker Compose: not checked" in output and "2 problem(s)" in output
+
+
+def test_doctor_docker_not_installed(doctor, capsys):
+    DoctorDocker.failure = FileNotFoundError("docker")
+    assert cli.main(["doctor"]) == 1
+    assert "install Docker Desktop: https://www.docker.com/" in capsys.readouterr().out
+
+
+def test_doctor_old_compose(doctor, capsys):
+    DoctorDocker.compose_version = "2.20.0\n"
+    assert cli.main(["doctor"]) == 1
+    assert "update Docker Desktop (docker compose 2.20.0 is older than 2.24)" in capsys.readouterr().out
+
+
+def test_doctor_claude_signed_out_or_missing(doctor, capsys):
+    doctor.setattr(cli, "is_claude_signed_in", lambda: False)
+    assert cli.main(["doctor"]) == 1
+    assert "Claude Code: signed out: run claude auth login" in capsys.readouterr().out
+
+    def missing():
+        raise ClaudeUnavailable("Claude Code isn't installed: https://claude.com/claude-code")
+    doctor.setattr(cli, "is_claude_signed_in", missing)
+    assert cli.main(["doctor"]) == 1
+    assert "Claude Code: Claude Code isn't installed: https://claude.com/claude-code" in capsys.readouterr().out
+
+
+def test_doctor_not_macos(doctor, capsys):
+    doctor.setattr(cli.platform, "system", lambda: "Linux")
+    assert cli.main(["doctor"]) == 1
+    assert "ABA runs on macOS only for now (this is Linux)" in capsys.readouterr().out
+
+
+def test_doctor_builds_the_image_only_when_asked_and_ready(doctor, capsys):
+    assert cli.main(["doctor", "--build-image"]) == 0
+    assert "building the workbench image" in capsys.readouterr().out
+    assert [arguments[0] for arguments in DoctorDocker.builds] == ["build"]
+
+    DoctorDocker.builds = []
+    doctor.setattr(cli, "is_claude_signed_in", lambda: False)
+    assert cli.main(["doctor", "--build-image"]) == 1
+    assert DoctorDocker.builds == []
+    assert "Workbench image: not built: fix the problems above first" in capsys.readouterr().out
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["--version"])
+    assert exit_.value.code == 0
+    assert capsys.readouterr().out.strip() == f"aba {cli.aba_version()}"
+
+
+def test_doctor_docker_that_does_not_answer(doctor, capsys):
+    class SlowDocker(DoctorDocker):
+        def run(self, arguments, timeout_seconds, stdin=None):
+            return DockerResult(124, "", "", True)
+    doctor.setattr(cli, "CliDockerClient", SlowDocker)
+    assert cli.main(["doctor"]) == 1
+    assert "Docker didn't answer in 30 s" in capsys.readouterr().out
+
+
+def test_doctor_docker_stopping_during_the_build(doctor, capsys):
+    class StopsMidBuild(DoctorDocker):
+        def run(self, arguments, timeout_seconds, stdin=None):
+            if arguments[0] == "build":
+                raise DockerUnavailable("Cannot connect to the Docker daemon")
+            return super().run(arguments, timeout_seconds, stdin)
+    doctor.setattr(cli, "CliDockerClient", StopsMidBuild)
+    assert cli.main(["doctor", "--build-image"]) == 1
+    assert "Docker stopped during the build" in capsys.readouterr().out
+
+
+# --- status ---
+
+
+def test_status_exit_codes(tmp_path, capsys):
+    repo = make_checkable_repo(tmp_path / "repo").resolve()
+    assert cli.main(["status", str(repo)]) == 1
+    assert "isn't approved yet" in capsys.readouterr().out
+    approve_plan(repo)
+    from aba.plan import load_plan
+    from aba.run_state import ItemState, ItemStatus, new_run_state, save_run_state
+
+    state = new_run_state(load_plan(repo), "run-1")
+    done = {item_id: ItemState(status=ItemStatus.DONE) for item_id in state.items}
+    save_run_state(repo, state.model_copy(update={"items": done}))
+    assert cli.main(["status", str(repo)]) == 0
+    blocked = {**done, "I2": ItemState(status=ItemStatus.BLOCKED, blocked_reason="round limit")}
+    save_run_state(repo, state.model_copy(update={"items": blocked}))
+    assert cli.main(["status", str(repo)]) == 2
+
+
+def test_approve_dry_run_shows_and_stamps_nothing(planned_repo, capsys):
+    assert cli.main(["approve", str(planned_repo), "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    assert "The whole plan" in output and "Not approved (dry run)." in output
+    assert load_plan(planned_repo).approved is None
+
+
+def test_status_of_an_unreadable_state_is_one_line(tmp_path, capsys):
+    repo = make_checkable_repo(tmp_path / "repo").resolve()
+    approve_plan(repo)
+    (repo / "aba/state.json").write_text("{not json")
+    assert cli.main(["status", str(repo)]) == 1
+    assert capsys.readouterr().err.startswith("aba: aba/state.json can't be read")

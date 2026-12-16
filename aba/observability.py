@@ -4,11 +4,14 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 from typing import TYPE_CHECKING
 
 from aba.llm import ClaudeResult
+from aba.plan import FINAL_ITEM_ID, compute_plan_hash, load_plan
+from aba.run_state import ItemStatus, load_run_state
 
 if TYPE_CHECKING:  # only for annotations; keeps this module free of the orchestrator's imports
     from aba.plan import Plan
@@ -323,3 +326,82 @@ def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", de
 
 def _cell(text: str) -> str:
     return " ".join(text.split()).replace("|", "\\|")[:300]
+
+
+# --- build status ---
+# `aba status`: where a build stands, from what ABA records (the approval, `aba/state.json`, the run
+# lock), in plain words with the next thing to do.
+
+
+class BuildStatus(StrEnum):
+    RUNNING = "running"
+    NOT_APPROVED = "not approved"
+    CHANGED_SINCE_APPROVAL = "changed since approval"
+    NOT_STARTED = "not started"
+    PLAN_DROPPED_ITEMS = "plan dropped items"
+    BLOCKED = "blocked"
+    CUT_OFF = "cut off"
+    DONE = "done"
+    STOPPED = "stopped"
+
+
+class RunStateUnreadable(RuntimeError):
+    """Raised when `aba/state.json` can't be read as ABA's run state."""
+
+
+def describe_build_status(repo_root: Path, is_running: bool, shown_repo: str = ".") -> tuple[BuildStatus, str]:
+    """The build's status, and text for the user. The first line is always `status: <status>` (for
+    skills to read); then a headline with the next step, one line per item, and the report files.
+    `shown_repo` is the repo as the user named it, for the commands in the text."""
+    status, headline, item_lines = _build_status(repo_root, is_running, shown_repo)
+    present = [name.as_posix() for name in (_REPORT_FILE, _BLOCKED_FILE) if (repo_root / name).is_file()]
+    files = [f"Files: {', '.join(present)}"] if present else []
+    return status, "\n".join([f"status: {status}", headline, *item_lines, *files])
+
+
+_REPORT_FILE = Path("aba/REPORT.md")
+_BLOCKED_FILE = Path("aba/BLOCKED.md")
+
+
+def _build_status(repo_root: Path, is_running: bool, repo: str) -> tuple[BuildStatus, str, list[str]]:
+    if is_running:
+        return BuildStatus.RUNNING, "A build is running now. `git log --oneline` shows its steps.", []
+    plan = load_plan(repo_root)
+    if plan.approved is None:
+        return BuildStatus.NOT_APPROVED, f"The plan isn't approved yet: `aba approve {repo} --commit`.", []
+    if plan.approved.plan_hash != compute_plan_hash(repo_root):
+        return (BuildStatus.CHANGED_SINCE_APPROVAL,
+                f"The plan changed since {plan.approved.by} approved it; approve it again: `aba approve {repo} --commit`.",
+                [])
+    try:
+        state = load_run_state(repo_root)
+    except ValueError as error:  # pydantic's ValidationError, or JSON that doesn't parse
+        raise RunStateUnreadable(f"aba/state.json can't be read: {str(error).splitlines()[0]}") from error
+    if state is None:
+        return BuildStatus.NOT_STARTED, f"Approved, not started yet: `aba run {repo}`.", []
+
+    plan_ids = [item.id for item in plan.items] + [FINAL_ITEM_ID]
+    lines = [f"  {item_id:10} {item.status}" + (f": {item.blocked_reason}" if item.blocked_reason else "")
+             for item_id, item in state.items.items()]
+    added = [item_id for item_id in plan_ids if item_id not in state.items]
+    lines += [f"  {item_id:10} pending (added to the plan)" for item_id in added]
+    dropped = sorted(set(state.items) - set(plan_ids))
+    if dropped:
+        return (BuildStatus.PLAN_DROPPED_ITEMS,
+                f"The approved plan no longer has {', '.join(dropped)}, which the build already worked on; "
+                f"`aba run` refuses until they're back in the plan.", lines)
+    blocked = [item_id for item_id, item in state.items.items() if item.status is ItemStatus.BLOCKED]
+    if blocked:
+        return (BuildStatus.BLOCKED, f"Blocked on {blocked[0]}. Read aba/BLOCKED.md, then "
+                f"`aba unblock {repo} {blocked[0]}` and `aba run {repo}`.", lines)
+    if state.in_progress is not None:
+        step = state.in_progress
+        return (BuildStatus.CUT_OFF, f"Stopped partway through {step.item_id} round {step.round} ({step.role}); "
+                f"`aba run {repo}` resumes it.", lines)
+    if added:
+        return (BuildStatus.STOPPED, f"The plan gained items since the build last ran; `aba run {repo}` builds them"
+                " (and runs the final pass again).", lines)
+    if state.items[FINAL_ITEM_ID].status is ItemStatus.DONE:
+        return (BuildStatus.DONE, f"Done: every scenario passes. Read aba/REPORT.md, then `aba start {repo}`.", lines)
+    return (BuildStatus.STOPPED, "Stopped between steps (usage limit, Docker, or a closed session); "
+            f"`aba run {repo}` continues it.", lines)

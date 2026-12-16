@@ -1,6 +1,10 @@
 {
   "name": "aba",
-  "owner": { "name": "ABA" },
+  "owner": {
+    "name": "Drew D. Lenhart",
+    "url": "https://github.com/dlenhart"
+  },
+  "description": "ABA: plan an app with Claude, approve it, and Claude Code agents build it on your Mac.",
   "plugins": [
     {
       "name": "aba",

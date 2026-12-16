@@ -2,7 +2,7 @@
 name: plan
 description: Plans a new app for ABA to build, with the user - product spec, architecture, work items, acceptance scenarios - and writes ABA's plan files, checked by `aba check`. Use when the user wants ABA to build an app, or types /aba:plan. Not for planning changes to an existing codebase.
 argument-hint: "[app idea]"
-allowed-tools: Bash(command -v aba) Bash(aba check:*) Bash(aba approve:*) Bash(aba run:*) Bash(git status:*) Bash(git rev-parse:*) Bash(git ls-files:*) Bash(git config user.name) Bash(git log:*)
+allowed-tools: Bash(aba doctor:*) Bash(aba check:*) Bash(aba approve:*) Bash(aba run:*) Bash(aba status:*) Bash(aba unblock:*) Bash(git status:*) Bash(git rev-parse:*) Bash(git ls-files:*) Bash(git config user.name) Bash(git log:*)
 ---
 
 # Plan an app for ABA
@@ -26,15 +26,17 @@ The user's idea, if they gave one: $ARGUMENTS
 
 ## Before starting
 
-1. Run `command -v aba` and `aba check --help`. If either fails, ABA's command isn't installed, or
-   is too old to have `aba check`. Tell the user to run this in a terminal, then start
-   `/aba:plan` again, and stop:
+1. Run `aba doctor`. Its first line is `aba <version>`.
+   - If `aba` isn't found, `doctor` is an unknown command, or the version differs from `version`
+     in `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`, ABA's command is missing or out of date.
+     Tell the user to run this in a terminal, then start `/aba:plan` again, and stop:
 
-   ```
-   uv tool install --reinstall "${CLAUDE_PLUGIN_ROOT}"
-   ```
+     ```
+     "${CLAUDE_PLUGIN_ROOT}/scripts/install.sh"
+     ```
 
-   It needs uv (`brew install uv`). Building also needs Docker Desktop with Compose 2.24 or newer.
+   - If it lists other problems (Docker not running, Claude Code signed out), name each with the
+     fix it gives, say they must be fixed before the build (not before planning), and continue.
 2. ABA builds new apps only, each in its own git repo. Run `git rev-parse --show-toplevel`, then
    `git ls-files` and `git ls-files --others --exclude-standard` (committed and new files). Continue
    only if the current folder is the top of a git repo and every file listed is a planning file
@@ -188,21 +190,10 @@ same choice. If their reply doesn't start with the word `approve`, don't treat i
 
 ## Step 7: Approve and build (only after the user types `approve`)
 
-1. Run `git config user.name` (fall back to the user's login name if it's empty), then
+1. Run `aba doctor`. If it reports a problem, show the fixes it gives and wait; when the user says
+   they're done, run it again. Approve nothing until it passes.
+2. Run `git config user.name` (fall back to the user's login name if it's empty), then
    `aba approve . --yes --commit --by "<name>"`. ABA stamps the approval and commits the planning
    files in one commit. If it refuses because other files are uncommitted, show which, and ask the
    user whether to remove them or add them to `.gitignore`; then run it again.
-2. Start `aba run .` (`ANTHROPIC_MODEL=<model> aba run .` if they named a model after `approve`) as a background command (the Bash tool's `run_in_background`), so this session
-   stays free and you are told when it ends. Tell the user the build has started, that it runs
-   unattended, and that `git log --oneline` shows each step. Don't poll it; if the user asks how it
-   is going, read `git log --oneline -10` and `aba/state.json`. If this session closes, the build
-   stops, and nothing is lost: running `aba run .` again resumes it.
-3. When it ends, read its exit code and the last lines of its output, then:
-
-   | Exit | Meaning | What you do |
-   |---|---|---|
-   | 0 | Every scenario passes | Summarize `aba/REPORT.md`, and give `aba start .` to run the app |
-   | 2 | An item is blocked | Summarize `aba/BLOCKED.md` and help the user decide: fix code, change the plan (then `aba check`, and `approve` again), or write guidance in `BLOCKED.md`. Then `aba unblock . <item>`, and start `aba run .` in the background again |
-   | 3 | Claude usage limit | Say so; when the user says to continue, start `aba run .` in the background again |
-   | 4 | Docker unreachable | Ask the user to start Docker Desktop, then start `aba run .` in the background again |
-   | 1 | A refusal | Show its one-line message and do what it says, with the user |
+3. Follow [build.md](build.md) from its step 2, with the model the user named after `approve`, if any.
