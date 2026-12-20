@@ -35,6 +35,14 @@
           "title": "Acceptance",
           "type": "array"
         },
+        "changes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Changes",
+          "type": "array"
+        },
         "depends_on": {
           "default": [],
           "items": {
@@ -50,6 +58,14 @@
         "id": {
           "title": "Id",
           "type": "string"
+        },
+        "removes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Removes",
+          "type": "array"
         },
         "title": {
           "title": "Title",

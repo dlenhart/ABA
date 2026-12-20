@@ -219,7 +219,7 @@ def render_run_summary(summary: RunSummary) -> str:
 
 _ROUND_HEADER = re.compile(r"^# (?P<item>\S+) round (?P<round>\d+): (?P<step>[a-z-]+) -> (?P<outcome>\S+)\s*$")
 _FINAL_MESSAGE_HEADING = "## Agent's final message"
-_STEP_ORDER = ("coder", "reviewer", "qa", "final-check")
+_STEP_ORDER = ("baseline", "coder", "reviewer", "qa", "test-review", "final-check")
 
 
 @dataclass(frozen=True)
@@ -293,12 +293,13 @@ def _what_is_needed(item_id: str, reason: str) -> str:
 
 
 def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", decisions: str,
-                  summary: RunSummary, repo_name: str) -> str:
+                  summary: RunSummary, repo_name: str, old_test_diffs: list[str] | None = None) -> str:
     outcome = ("Every acceptance scenario passes in the workbench, and the packaged app's image builds (the "
                "scenarios weren't run in it)." if plan.app_kind == "cli" else
                "Every acceptance scenario passes, in the workbench and in the packaged app.")
     lines = [f"# {repo_name}: built by ABA", "",
              f"{outcome} Run {state.run_id}.", "",
+             *_render_feature(plan, state, summary), *_render_old_tests(old_test_diffs or []),
              "## How to run it", "",
              "In a terminal, in this folder (the app keeps running there until you press Ctrl+C):", "",
              "- Safer: `aba start .` checks `docker-compose.yml` first, then runs `docker compose up --build`.",
@@ -314,7 +315,7 @@ def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", de
                      "entry to reach it from your browser.")
     lines += ["", "## Scenario results", "",
               "| Scenario | Description | Item | Workbench | Packaged |", "|---|---|---|---|---|"]
-    for scenario in plan.scenarios:
+    for scenario in plan.lasting_scenarios:
         packaged = final.packaged_scenarios.get(scenario.id) or ("build only" if plan.app_kind == "cli" else "-")
         lines.append(f"| {scenario.id} | {_cell(scenario.description)} | {plan.owner_of(scenario.id)} | "
                      f"{final.workbench_scenarios.get(scenario.id, '-')} | {packaged} |")
@@ -326,6 +327,30 @@ def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", de
         lines += ["", "## Scan notes (warnings, not failures)", "", *[f"- {note}" for note in final.notes]]
     lines += ["", render_run_summary(summary).rstrip()]
     return "\n".join(lines) + "\n"
+
+
+def _render_feature(plan: "Plan", state: "RunState", summary: RunSummary) -> list[str]:
+    """What a run on a finished app added, changed, and removed; nothing for an app's first build."""
+    if not state.feature_items:
+        return []
+    calls = sum(role.calls for role in summary.roles)
+    cost = sum(role.total_cost_usd for role in summary.roles)
+    lines = ["## Added in this build", "", f"{calls} agent calls, about ${cost:.2f}.", ""]
+    for item_id in state.feature_items:
+        item = plan.item(item_id)
+        lines.append(f"- **{item.id} {_cell(item.title)}**")
+        lines += [f"  - Changed {scenario_id}: {_cell(plan.scenario(scenario_id).description)}. Now: "
+                  f"{_cell(plan.scenario(scenario_id).expected)}" for scenario_id in item.changes]
+        lines += [f"  - Removed {scenario_id}: {_cell(plan.scenario(scenario_id).description)}" for scenario_id in item.removes]
+    return [*lines, ""]
+
+
+def _render_old_tests(diffs: list[str]) -> list[str]:
+    if not diffs:
+        return []
+    return ["## Earlier tests that were updated", "",
+            "A later item made these outdated, so QA updated them and a separate reviewer agreed. Worth a look, because "
+            "a test that checks less than before can hide a problem:", "", *[f"- `{path}`" for path in diffs], ""]
 
 
 def _cell(text: str) -> str:

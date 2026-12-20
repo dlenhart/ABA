@@ -319,6 +319,25 @@ def test_final_check_passes_for_hello_web(tmp_path):
     assert leftovers(project) == ""
 
 
+def test_baseline_check_passes_then_catches_a_hand_edit(tmp_path):
+    from aba.verify import run_acceptance_gate, read_acceptance_test_names, run_baseline_check
+
+    repo = hello_web_repo(tmp_path)
+    with real_workbench(repo, tmp_path) as (workbench, _):
+        plan = load_plan(repo)
+        gates, names = run_baseline_check(workbench, plan, ("S1",))
+        assert all(gate.passed for gate in gates), gates
+        assert len(names) == 1 and "S1" in names[0]
+        # A build's own gate runs in /workspace, the baseline in a fresh checkout: the names must agree.
+        assert workbench.execute(f"({plan.run.install}) && ({plan.run.build})", {}, 600).exit_code == 0
+        assert run_acceptance_gate(workbench, plan, ("S1",)).passed
+        assert read_acceptance_test_names(workbench) == names
+        (repo / "app.py").write_text((repo / "app.py").read_text().replace("hello, {name}", "goodbye, {name}"))
+        run_git(repo, "commit", "-q", "-am", "hand edit")
+        gates, names = run_baseline_check(workbench, plan, ("S1",))
+        assert not all(gate.passed for gate in gates) and len(names) == 1
+
+
 def test_browser_reaches_a_packaged_service_named_web(tmp_path):
     """Chromium forces HTTPS for the host name `web`, so ABA gives tests the container's address."""
     from aba.runtime import ComposeStack, final_project_name

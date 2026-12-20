@@ -9,14 +9,13 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 from typing import Literal
 
-from aba.plan import FINAL_ITEM_ID, Plan
+from aba.plan import FINAL_ITEM_ID, STATE_FILE, BuiltWork, Plan
 from aba.policy_gate import Role
 
 
 # --- run state ---
 # The run's durable state, kept in the target repo so a run can resume after any interruption.
 
-STATE_FILE = Path("aba/state.json")
 
 
 class ItemStatus(StrEnum):
@@ -24,6 +23,7 @@ class ItemStatus(StrEnum):
     CODING = "coding"
     REVIEW = "review"
     QA = "qa"
+    TEST_REVIEW = "test_review"  # QA changed tests of finished items; a reviewer judges whether it should have
     DONE = "done"
     BLOCKED = "blocked"
 
@@ -34,6 +34,8 @@ class ItemState(BaseModel):
     status: ItemStatus = ItemStatus.PENDING
     round: int = 0
     step_attempts: int = 0
+    # QA's attempts in this round whose only fault was in the tests; not step failures, which block.
+    test_rejections: int = 0
     base_commit: str | None = None
     blocked_reason: str | None = None
     # Set by `aba unblock`: the archived BLOCKED.md (with the user's guidance), given to agents.
@@ -58,6 +60,13 @@ class RunState(BaseModel):
     run_id: str
     items: dict[str, ItemState]
     in_progress: StepMarker | None = None
+    # The items added to a finished app that this run builds; empty for an app's first build.
+    feature_items: tuple[str, ...] = ()
+    needs_baseline_check: bool = False
+    previous_run_id: str | None = None  # whose reports are archived when a feature's run starts
+    built: BuiltWork = BuiltWork()
+    # Every acceptance test of the finished items, by name, so none can disappear unnoticed.
+    known_tests: tuple[str, ...] = ()
 
 
 def new_run_state(plan: Plan, run_id: str) -> RunState:
@@ -104,6 +113,8 @@ class Outcome(StrEnum):
     REVIEW_FAILED = "review_failed"
     QA_PASSED = "qa_passed"
     QA_FAILED = "qa_failed"
+    QA_PASSED_OLD_TESTS_CHANGED = "qa_passed_old_tests_changed"
+    QA_TESTS_REJECTED = "qa_tests_rejected"
     STEP_FAILED = "step_failed"
     FINAL_CHECK_PASSED = "final_check_passed"
     FINAL_CHECK_FAILED = "final_check_failed"
@@ -122,6 +133,11 @@ class NextStep:
     role: Role
     # The driver's own final check (no agent); it takes QA's place in the final item.
     is_final_check: bool = False
+    is_test_review: bool = False
+
+    @property
+    def name(self) -> str:
+        return "test-review" if self.is_test_review else str(self.role)
 
 
 _ROLE_FOR_STATUS = {
@@ -129,8 +145,9 @@ _ROLE_FOR_STATUS = {
     ItemStatus.CODING: Role.CODER,
     ItemStatus.REVIEW: Role.REVIEWER,
     ItemStatus.QA: Role.QA,
+    ItemStatus.TEST_REVIEW: Role.REVIEWER,
 }
-_ACTIVE = frozenset({ItemStatus.CODING, ItemStatus.REVIEW, ItemStatus.QA})
+_ACTIVE = frozenset({ItemStatus.CODING, ItemStatus.REVIEW, ItemStatus.QA, ItemStatus.TEST_REVIEW})
 
 
 def next_step(state: RunState, plan: Plan) -> NextStep | None:
@@ -145,7 +162,8 @@ def next_step(state: RunState, plan: Plan) -> NextStep | None:
         unmet = [d for d in item.depends_on if state.items[d].status is not ItemStatus.DONE]
         if unmet:
             raise ValueError(f"item {item.id} is next but depends on unfinished {unmet}")
-        return NextStep(item.id, _ROLE_FOR_STATUS[item_state.status])
+        return NextStep(item.id, _ROLE_FOR_STATUS[item_state.status],
+                        is_test_review=item_state.status is ItemStatus.TEST_REVIEW)
     final = state.items[FINAL_ITEM_ID]
     if final.status is ItemStatus.DONE:
         return None
@@ -204,24 +222,33 @@ def _transition(current: ItemState, outcome: Outcome, reason: str) -> ItemState:
     if outcome is Outcome.NEEDS_HUMAN:
         return _blocked(current, f"needs human: {reason}")
 
+    if status is ItemStatus.QA and outcome is Outcome.QA_TESTS_REJECTED:
+        # The app works; only QA can fix its own tests, so it tries again before a round is spent.
+        if current.test_rejections + 1 < MAX_STEP_ATTEMPTS:
+            return current.model_copy(update={"test_rejections": current.test_rejections + 1, "step_attempts": 0})
+        outcome = Outcome.QA_FAILED
+
     allowed = {
         (ItemStatus.CODING, Outcome.CODER_READY): ItemStatus.REVIEW,
         (ItemStatus.REVIEW, Outcome.REVIEW_PASSED): ItemStatus.QA,
         (ItemStatus.QA, Outcome.QA_PASSED): ItemStatus.DONE,
+        (ItemStatus.QA, Outcome.QA_PASSED_OLD_TESTS_CHANGED): ItemStatus.TEST_REVIEW,
+        (ItemStatus.TEST_REVIEW, Outcome.REVIEW_PASSED): ItemStatus.DONE,
     }
     if (status, outcome) in allowed:
-        return current.model_copy(update={"status": allowed[(status, outcome)], "step_attempts": 0})
+        return current.model_copy(update={"status": allowed[(status, outcome)], "step_attempts": 0, "test_rejections": 0})
 
     failures = {
         (ItemStatus.CODING, Outcome.UNIT_GATE_FAILED),
         (ItemStatus.REVIEW, Outcome.REVIEW_FAILED),
         (ItemStatus.QA, Outcome.QA_FAILED),
+        (ItemStatus.TEST_REVIEW, Outcome.REVIEW_FAILED),
     }
     if (status, outcome) in failures:
         if current.round >= MAX_ROUNDS:
             return _blocked(current, ROUND_LIMIT_REASON)
         return current.model_copy(
-            update={"status": ItemStatus.CODING, "round": current.round + 1, "step_attempts": 0}
+            update={"status": ItemStatus.CODING, "round": current.round + 1, "step_attempts": 0, "test_rejections": 0}
         )
 
     raise ValueError(f"no transition from {status} on {outcome}")
@@ -239,7 +266,7 @@ def unblock_item(state: RunState, item_id: str, guidance_path: str | None) -> Ru
         else {"status": ItemStatus.CODING, "round": 1}
     )
     updated = current.model_copy(update={
-        **restart, "step_attempts": 0, "blocked_reason": None, "guidance_path": guidance_path,
+        **restart, "step_attempts": 0, "test_rejections": 0, "blocked_reason": None, "guidance_path": guidance_path,
         "unblock_count": current.unblock_count + 1,
     })
     return _with_item(state, item_id, updated)

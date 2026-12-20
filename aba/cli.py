@@ -20,11 +20,14 @@ from aba.plan import (
     HASHED_DOCUMENT_DIRECTORIES,
     PLAN_FILE,
     PLAN_PATHS,
+    STATE_FILE,
     WORKBENCH_DOCKERFILE,
     PlanChangedSinceApproval,
     PlanInvalid,
     PlanNotApproved,
     compute_plan_hash,
+    describe_declared_changes,
+    find_undeclared_changes,
     load_plan,
     stamp_approval,
 )
@@ -37,10 +40,12 @@ from aba.repository import (
     default_control_root,
     find_last_approved_commit,
     is_run_active,
+    HardenedGit,
+    load_built_work,
     open_trusted_repository,
     run_lock_path,
 )
-from aba.run_state import ItemStatus, load_run_state
+from aba.run_state import ItemStatus, RunState, load_run_state
 from aba.runtime import (
     COMPOSE_FILE,
     CliDockerClient,
@@ -367,6 +372,10 @@ def _status(repo: Path, shown_repo: str) -> int:
 def _check(repo: Path) -> int:
     """Read-only, so no lock: it may run while a build is going, and it never changes the repo."""
     findings = check_plan_files(repo)
+    if not findings and _readable_run_state(repo) is not None:
+        git = open_trusted_repository(repo, ControlDirectory(default_control_root(repo), repo)).git
+        findings, declared = _effect_on_finished_app(repo, git)
+        _print_declared_changes(declared)
     if findings:
         print(f"aba check: {len(findings)} problem(s) in {repo}:", file=sys.stderr)
         for finding in findings:
@@ -377,6 +386,27 @@ def _check(repo: Path) -> int:
     if not status.startswith("Approved"):
         print(f"Next: commit, then `aba approve {repo}`.")
     return EXIT_DONE
+
+
+def _effect_on_finished_app(repo: Path, git: HardenedGit) -> tuple[list[str], list[str]]:
+    """(problems: finished work altered without saying so, what the new items say they change)."""
+    state = _readable_run_state(repo)
+    if state is None:
+        return [], []  # nothing built, and maybe no commits yet
+    plan, built = load_plan(repo), load_built_work(git, state)
+    return find_undeclared_changes(built, plan), describe_declared_changes(built, plan)
+
+
+def _readable_run_state(repo: Path) -> RunState | None:
+    try:
+        return load_run_state(repo)
+    except ValueError as error:
+        raise RunStateUnreadable(f"{STATE_FILE} can't be read: {str(error).splitlines()[0]}") from error
+
+
+def _print_declared_changes(declared: list[str]) -> None:
+    if declared:
+        print("This changes what the app does today:\n\n" + "\n".join(f"- {change}" for change in declared) + "\n")
 
 
 def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = False, is_dry_run: bool = False,
@@ -394,6 +424,9 @@ def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = 
                 git.commit_all(f"Approve plan (by {plan.approved.by})")
                 print(f"Committed. Run `aba run {repo}`.")
             return EXIT_DONE
+        undeclared, declared = _effect_on_finished_app(repo, git)
+        if undeclared:
+            raise PlanInvalid("; ".join(undeclared))
         commit = find_last_approved_commit(git, repo, plan.approved.plan_hash) if plan.approved else None
         if commit is not None:
             print(f"Changes since the plan was last approved (commit {commit[:12]}):\n")
@@ -401,6 +434,7 @@ def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = 
         else:
             print("No approved version of the plan is in git history. The whole plan:\n")
             print(_plan_files_text(repo))
+        _print_declared_changes(declared)
         if is_dry_run:
             print("\nNot approved (dry run).")
             return EXIT_DONE

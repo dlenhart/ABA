@@ -72,10 +72,12 @@ class PromptContext:
     prior_findings: str
     review_diff_path: str | None
     user_guidance: str | None
+    is_test_review: bool = False
 
 
 def build_role_prompt(context: PromptContext, plan: Plan) -> str:
-    template = Template((PROMPTS_DIRECTORY / f"{context.role}.md").read_text(encoding="utf-8"))
+    template_name = "test_reviewer" if context.is_test_review else str(context.role)
+    template = Template((PROMPTS_DIRECTORY / f"{template_name}.md").read_text(encoding="utf-8"))
     return template.substitute(
         item_id=context.item.id,
         item_title=context.item.title,
@@ -90,7 +92,18 @@ def build_role_prompt(context: PromptContext, plan: Plan) -> str:
         user_guidance=(context.user_guidance or "").strip() or NONE_TEXT,
         run_commands=_render_run_commands(plan),
         packaging_rules=describe_compose_rules(plan),
+        effect_on_finished_app=_render_effect_on_finished_app(context.item, plan),
     )
+
+
+def _render_effect_on_finished_app(item: Item, plan: Plan) -> str:
+    lines = [f"- It changes [{scenario_id}] {plan.scenario(scenario_id).description}. What the list above says is the new "
+             f"behavior. Its tests are in `{ACCEPTANCE_TEST_DIRECTORY}/{plan.owner_of(scenario_id)}/`."
+             for scenario_id in item.changes]
+    lines += [f"- It removes [{scenario_id}] {plan.scenario(scenario_id).description}: the app must no longer do this. "
+              f"Its tests are in `{ACCEPTANCE_TEST_DIRECTORY}/{plan.owner_of(scenario_id)}/`."
+              for scenario_id in item.removes]
+    return "\n".join(lines) or "- The plan names nothing it changes or removes."
 
 
 def _render_scenarios(scenarios: tuple[Scenario, ...]) -> str:

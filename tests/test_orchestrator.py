@@ -44,7 +44,10 @@ def qa(item_id="I1", text=QA_PASS):
 
 UNIT_OK = passing(junit(("unit", "passed")))
 ACCEPT_I1 = passing(junit(("[S1] adds", "passed")))
+OK = (CommandResult(0, "ok", False), None)
 ACCEPT_BOTH = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed")))
+
+BASELINE_OK = [OK, OK, UNIT_OK, ACCEPT_BOTH]  # clone, install and build, unit tests, acceptance tests
 
 
 @pytest.fixture()
@@ -176,13 +179,13 @@ def test_qa_gate_includes_done_items_scenarios(setup):
     regression = passing(junit(("[S2] persists", "passed")))  # S1 from done item I1 missing
     driver, _, _ = make(
         [coder(), reply(SHIP), qa("I1"), coder({"src/store.js": "db"}), reply(SHIP), qa("I2"),
-         coder(text="STATUS: NEEDS_HUMAN x")],
-        [UNIT_OK, ACCEPT_I1, UNIT_OK, regression],
+         qa("I2")],
+        [UNIT_OK, ACCEPT_I1, UNIT_OK, regression, ACCEPT_BOTH],
     )
-    driver.run()
-    state = load_run_state(repo)
-    assert state.items["I2"].round == 2
-    assert "no test for scenario S1" in (repo / "aba/rounds/I2/1-qa.md").read_text()
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    # Only a test is missing, so QA tries again: no coder call, no round used.
+    assert load_run_state(repo).items["I2"].round == 1
+    assert "no test for scenario S1" in (repo / "aba/rounds/I2/1-qa-failed-1.md").read_text()
 
 
 def test_three_failed_rounds_block(setup):
@@ -874,9 +877,303 @@ def test_new_item_after_finish_reruns_final(setup):
                                                       "steps": ["Search Soup"], "expected": "Soup is listed"})))
     approve_plan(repo)
     run_git(repo, "commit", "-q", "-am", "add I3")
-    accept_all = passing(junit(("[S1] a", "passed"), ("[S2] b", "passed"), ("[S3] c", "passed", "I3/spec.ts")))
-    driver, runner, _ = make([coder({"src/search.js": "s"}), reply(SHIP), qa("I3")], [UNIT_OK, accept_all])
+    accept_all = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed"), ("[S3] c", "passed", "I3/spec.ts")))
+    driver, runner, _ = make([coder({"src/search.js": "s"}), reply(SHIP), qa("I3")], [*BASELINE_OK, UNIT_OK, accept_all])
     assert driver.run() is RunOutcome.ALL_ITEMS_DONE
     assert driver.final_check.calls == 1
     assert "| S3 | Search finds Soup | I3 |" in (repo / "aba/REPORT.md").read_text()
     assert subjects(repo)[-1] == "aba: final r0 final-check -> final_check_passed"
+
+
+# --- features on a finished app (Plan 11) ---
+
+S2_CHANGED = {"id": "S2", "description": "Recipes survive a restart", "steps": ["Restart"], "expected": "Soup is listed first"}
+
+
+def finished_app_with(setup, item, scenarios=(), edit=None):
+    """The two-item app built, then `item` (I3) added to its plan, approved, and committed."""
+    from tests.helpers import edit_plan
+
+    repo, _, make = setup
+    driver, _, _ = make(ITEMS_DONE, ITEMS_DONE_WORKBENCH)
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+
+    def change(document):
+        document["items"].append({"id": "I3", "title": "Search", "description": "d", "depends_on": ["I1", "I2"],
+                                  "acceptance": [], **item})
+        document["scenarios"] += scenarios
+        if edit:
+            edit(document)
+
+    edit_plan(repo, change)
+    approve_plan(repo)
+    run_git(repo, "commit", "-q", "-am", "add I3")
+    return repo, make
+
+
+def replace_s2(document):
+    document["scenarios"] = [S2_CHANGED if s["id"] == "S2" else s for s in document["scenarios"]]
+
+
+def old_test_update(text=QA_PASS):
+    return reply(text, {"tests/acceptance/I2/spec.ts": "test I2, updated"})
+
+
+def test_feature_that_changes_an_old_scenario_updates_its_test_after_review(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    first_run = load_run_state(repo).run_id
+    later = lambda: datetime(2026, 12, 20, 9, 0, 0, tzinfo=timezone.utc)  # noqa: E731
+    driver, runner, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                             [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    driver.driver._clock = later
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    state = load_run_state(repo)
+    assert state.items["I3"].round == 1 and state.run_id == "20261220-090000" != first_run
+    assert "aba: I3 r1 qa -> qa_passed_old_tests_changed" in subjects(repo)
+    assert "aba: I3 r1 test-review -> review_passed" in subjects(repo)
+    assert "It changes [S2]" in runner.invocations[0].prompt and "Soup is listed first" in runner.invocations[0].prompt
+    review_prompt = runner.invocations[3].prompt
+    assert "You are the test reviewer" in review_prompt and "aba/rounds/I3/1-old-tests.patch" in review_prompt
+    assert "test I2, updated" in (repo / "aba/rounds/I3/1-old-tests.patch").read_text()
+    report = (repo / "aba/REPORT.md").read_text()
+    assert "## Added in this build" in report and "Changed S2" in report and "4 agent calls" in report
+    assert "aba/rounds/I3/1-old-tests.patch" in report
+    assert (repo / "aba/runs" / first_run / "REPORT.md").is_file()
+
+
+def test_rejected_test_change_goes_to_another_round(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    refusal = reply("VERDICT: DO NOT SHIP\nThe test checks less than before.")
+    driver, runner, _ = make(
+        [coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), refusal,
+         coder({"src/order.js": "y"}), reply(SHIP), reply(QA_PASS, {"tests/acceptance/I2/spec.ts": "stricter"}), reply(SHIP)],
+        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert load_run_state(repo).items["I3"].round == 2
+    for later_call in (4, 6):  # the coder and QA both see why
+        assert "The test checks less than before." in runner.invocations[later_call].prompt
+
+
+def test_unreviewed_test_change_is_still_reviewed_in_a_later_round(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, _, _ = make(
+        [coder({"src/order.js": "x"}), reply(SHIP), old_test_update("QA: FAIL\nbroken"),
+         coder({"src/order.js": "y"}), reply(SHIP), reply(QA_PASS), reply(SHIP)],
+        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "aba: I3 r2 test-review -> review_passed" in subjects(repo)
+
+
+def test_undeclared_outdated_test_is_resolved_without_the_user(setup):
+    s3 = {"id": "S3", "description": "Search finds Soup", "steps": ["Search"], "expected": "Soup"}
+    repo, make = finished_app_with(setup, {"acceptance": ["S3"]}, [s3])
+    accept_all = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed"), ("[S3] c", "passed", "I3/spec.ts")))
+    both = reply(QA_PASS, {"tests/acceptance/I3/spec.ts": "t", "tests/acceptance/I1/spec.ts": "new label"})
+    driver, _, _ = make([coder({"src/s.js": "x"}), reply(SHIP), both, reply(SHIP)], [*BASELINE_OK, UNIT_OK, accept_all])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+
+
+def test_disappeared_old_test_goes_back_to_qa_without_a_round(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    with_neighbour = passing(junit(("[S1] adds", "passed"), ("[S1] adds twice", "passed"), ("[S2] persists", "passed")))
+    driver, runner, _ = make(
+        [coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(QA_PASS), reply(SHIP)],
+        [OK, OK, UNIT_OK, with_neighbour, UNIT_OK, ACCEPT_BOTH, with_neighbour])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert load_run_state(repo).items["I3"].round == 1
+    assert "[S1] adds twice" in runner.invocations[3].prompt
+
+
+def test_qa_that_keeps_failing_on_tests_uses_a_round(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    only_s1 = passing(junit(("[S1] adds", "passed")))
+    # A step that fails in between (a timeout) is counted apart: together they must not block the item.
+    driver, runner, _ = make(
+        [coder({"src/order.js": "x"}), reply(SHIP), reply(QA_PASS), reply(QA_PASS), unreadable(), reply(QA_PASS),
+         coder(text="STATUS: NEEDS_HUMAN stop")],
+        [*BASELINE_OK, UNIT_OK, only_s1, only_s1, only_s1])
+    assert driver.run() is RunOutcome.BLOCKED
+    item = load_run_state(repo).items["I3"]
+    assert item.round == 2 and item.blocked_reason == "needs human: stop"
+    assert "no test for scenario S2" in runner.invocations[6].prompt
+
+
+def test_removed_feature_drops_its_scenario_and_tests(setup):
+    s3 = {"id": "S3", "description": "There is no S2 feature", "steps": ["Look"], "expected": "Nothing"}
+    repo, make = finished_app_with(setup, {"acceptance": ["S3"], "removes": ["S2"]}, [s3])
+
+    accept = passing(junit(("[S1] adds", "passed"), ("[S3] gone", "passed", "I3/spec.ts")))
+    # QA has no way to delete a file, so it empties it.
+    qa_removes = reply(QA_PASS, {"tests/acceptance/I3/spec.ts": "t", "tests/acceptance/I2/spec.ts": "// S2 was removed"})
+    driver, runner, _ = make([coder({"src/s.js": "x"}), reply(SHIP), qa_removes, reply(SHIP)], [*BASELINE_OK, UNIT_OK, accept])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "It removes [S2]" in runner.invocations[0].prompt
+    report = (repo / "aba/REPORT.md").read_text()
+    assert "Removed S2" in report and "| S2 |" not in report and "| S3 |" in report
+
+
+def test_failing_baseline_reaches_the_coder_and_the_build_goes_on(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    broken = (CommandResult(1, "", False), junit(("[S1] adds", "failed"), ("[S2] persists", "passed")))
+    driver, runner, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                             [OK, OK, UNIT_OK, broken, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "aba: baseline check -> failed" in subjects(repo)
+    assert "already failed some of its own checks" in runner.invocations[0].prompt
+    assert "[S1] adds" in runner.invocations[0].prompt
+
+
+def test_docker_stopping_in_the_baseline_is_resumable(setup):
+    from aba.runtime import DockerUnavailable
+
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, _, workbench = make([], [])
+    workbench.raise_on_execute = DockerUnavailable("Cannot connect to the Docker daemon")
+    assert driver.run() is RunOutcome.DOCKER_UNAVAILABLE
+    assert load_run_state(repo).needs_baseline_check and not run_git(repo, "status", "--porcelain")
+    driver, _, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+
+
+def test_undeclared_change_to_finished_work_is_refused(setup):
+    from aba.plan import PlanInvalid
+
+    s3 = {"id": "S3", "description": "x", "steps": ["x"], "expected": "x"}
+    repo, make = finished_app_with(setup, {"acceptance": ["S3"]}, [s3], edit=replace_s2)
+    driver, runner, _ = make([], [])
+    with pytest.raises(PlanInvalid, match=r"changes: \[S2\]"):
+        driver.run()
+
+
+def test_changed_scenario_with_an_untouched_test_is_questioned_then_reviewed(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, runner, _ = make([coder({"src/order.js": "x"}), reply(SHIP), reply(QA_PASS), reply(QA_PASS), reply(SHIP)],
+                             [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "nothing shows the new expected result" in runner.invocations[3].prompt
+    assert "QA left the tests" in (repo / "aba/rounds/I3/1-old-tests.patch").read_text()
+
+
+def test_untagged_test_of_a_removed_feature_may_go(setup):
+    s3 = {"id": "S3", "description": "There is no S2 feature", "steps": ["Look"], "expected": "Nothing"}
+    repo, make = finished_app_with(setup, {"acceptance": ["S3"], "removes": ["S2"]}, [s3])
+    before = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed"), ("persists twice", "passed")))
+    after = passing(junit(("[S1] adds", "passed"), ("[S3] gone", "passed", "I3/spec.ts")))
+    qa_removes = reply(QA_PASS, {"tests/acceptance/I3/spec.ts": "t", "tests/acceptance/I2/spec.ts": "// S2 was removed"})
+    driver, _, _ = make([coder({"src/s.js": "x"}), reply(SHIP), qa_removes, reply(SHIP)], [OK, OK, UNIT_OK, before, UNIT_OK, after])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert load_run_state(repo).items["I3"].round == 1
+
+
+def test_rejected_test_change_that_is_undone_is_not_reported_as_accepted(setup):
+    s3 = {"id": "S3", "description": "Search finds Soup", "steps": ["Search"], "expected": "Soup"}
+    repo, make = finished_app_with(setup, {"acceptance": ["S3"]}, [s3])
+    original = (repo / "tests/acceptance/I1/spec.ts").read_text()
+    accept_all = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed"), ("[S3] c", "passed", "I3/spec.ts")))
+    weakens = reply(QA_PASS, {"tests/acceptance/I3/spec.ts": "t", "tests/acceptance/I1/spec.ts": "weaker"})
+    restores = reply(QA_PASS, {"tests/acceptance/I1/spec.ts": original})
+    driver, _, _ = make(
+        [coder({"src/s.js": "x"}), reply(SHIP), weakens, reply(DO_NOT_SHIP), coder({"src/s.js": "y"}), reply(SHIP), restores],
+        [*BASELINE_OK, UNIT_OK, accept_all, UNIT_OK, accept_all])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "old-tests.patch" not in (repo / "aba/REPORT.md").read_text()
+
+
+def test_usage_limit_in_the_test_review_resumes_there(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, _, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), usage_limit()],
+                        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.USAGE_LIMIT
+    assert load_run_state(repo).items["I3"].status is ItemStatus.TEST_REVIEW
+    driver, _, _ = make([reply(SHIP)], [])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+
+
+def test_item_added_while_a_feature_is_blocked_joins_its_report(setup):
+    from tests.helpers import edit_plan
+
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN a key")], BASELINE_OK)
+    assert driver.run() is RunOutcome.BLOCKED
+    edit_plan(repo, lambda d: (d["items"].append({"id": "I4", "title": "Also this", "description": "d", "depends_on": ["I3"],
+                                                  "acceptance": ["S4"]}),
+                               d["scenarios"].append({"id": "S4", "description": "x", "steps": ["x"], "expected": "x"})))
+    approve_plan(repo)
+    run_git(repo, "commit", "-q", "-am", "add I4")
+    state = load_run_state(repo)
+    driver, _, _ = make([], [])
+    assert driver.driver.prepare() is RunOutcome.BLOCKED
+    assert driver.driver._state.feature_items == ("I3", "I4") and state.feature_items == ("I3",)
+
+
+def test_unbuilt_change_is_still_caught_after_later_state_commits(setup):
+    """The comparison is with what was built, not with the plan as last committed."""
+    from aba.plan import PlanInvalid
+    from tests.helpers import edit_plan
+
+    repo, make = finished_app_with(setup, {"changes": ["S2"], "acceptance": ["S3"]},
+                                   [{"id": "S3", "description": "x", "steps": ["x"], "expected": "x"}], edit=replace_s2)
+    driver, _, _ = make([coder(text="STATUS: NEEDS_HUMAN a key")], BASELINE_OK)
+    assert driver.run() is RunOutcome.BLOCKED
+
+    def stop_declaring(document):
+        next(item for item in document["items"] if item["id"] == "I3").pop("changes")
+
+    edit_plan(repo, stop_declaring)
+    approve_plan(repo)
+    run_git(repo, "commit", "-q", "-am", "edit plan")
+    driver, _, _ = make([], [])
+    with pytest.raises(PlanInvalid, match=r"changes: \[S2\]"):
+        driver.run()
+
+
+def test_broken_plan_in_history_does_not_matter_once_fixed(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    good = (repo / "aba/plan.yaml").read_text()
+    # State from before ABA recorded what it built, committed together with a plan that doesn't load.
+    state = load_run_state(repo)
+    (repo / "aba/plan.yaml").write_text("items: [")
+    (repo / "aba/state.json").write_text(state.model_dump_json(exclude={"built"}))
+    run_git(repo, "commit", "-q", "-am", "broken")
+    (repo / "aba/plan.yaml").write_text(good)
+    run_git(repo, "commit", "-q", "-am", "fixed")
+    driver, _, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert set(load_run_state(repo).built.items) == {"I1", "I2", "I3"}
+
+
+def test_two_features_in_a_row(setup):
+    from tests.helpers import edit_plan
+
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    driver, _, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                        [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    driver.driver._clock = lambda: datetime(2026, 12, 20, 9, 0, 0, tzinfo=timezone.utc)
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+
+    def change_again(document):
+        document["items"].append({"id": "I4", "title": "Again", "description": "d", "depends_on": ["I3"], "acceptance": [],
+                                  "changes": ["S2"]})
+        document["scenarios"] = [{**s, "expected": "Newest"} if s["id"] == "S2" else s for s in document["scenarios"]]
+
+    edit_plan(repo, change_again)
+    approve_plan(repo)
+    run_git(repo, "commit", "-q", "-am", "add I4")
+    again = reply(QA_PASS, {"tests/acceptance/I2/spec.ts": "newest"})
+    driver, _, _ = make([coder({"src/order.js": "z"}), reply(SHIP), again, reply(SHIP)], [*BASELINE_OK, UNIT_OK, ACCEPT_BOTH])
+    driver.driver._clock = lambda: datetime(2026, 12, 21, 9, 0, 0, tzinfo=timezone.utc)
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    report = (repo / "aba/REPORT.md").read_text()
+    assert "**I4 Again**" in report and "**I3 Search**" not in report and "aba/rounds/I4/1-old-tests.patch" in report
+
+
+def test_baseline_that_cannot_run_is_not_blamed_on_the_app(setup):
+    repo, make = finished_app_with(setup, {"changes": ["S2"]}, edit=replace_s2)
+    no_clone = (CommandResult(1, "disk full", False), None)
+    driver, runner, _ = make([coder({"src/order.js": "x"}), reply(SHIP), old_test_update(), reply(SHIP)],
+                             [no_clone, no_clone, no_clone, UNIT_OK, ACCEPT_BOTH])
+    assert driver.run() is RunOutcome.ALL_ITEMS_DONE
+    assert "aba: baseline check -> could not run" in subjects(repo)
+    assert "already failed" not in runner.invocations[0].prompt

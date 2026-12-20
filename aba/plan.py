@@ -67,6 +67,10 @@ class Item(_Frozen):
     description: str
     depends_on: tuple[str, ...] = ()
     acceptance: tuple[str, ...]
+    # Finished scenarios, owned by items this one depends on, whose expected result it changes.
+    changes: tuple[str, ...] = ()
+    # Finished scenarios that no longer apply once this item is built. They stay in the plan as history.
+    removes: tuple[str, ...] = ()
 
 
 class Scenario(_Frozen):
@@ -107,8 +111,12 @@ class Plan(_Frozen):
 
         owners: dict[str, str] = {}
         for item in self.items:
-            if not item.acceptance:
-                raise PlanInvalid(f"item {item.id} has no acceptance scenarios")
+            if not item.acceptance and item.removes:
+                raise PlanInvalid(f"item {item.id} removes something, so it needs a scenario of its own showing it's gone")
+            if not item.acceptance and not item.changes:
+                raise PlanInvalid(f"item {item.id} has no acceptance scenarios and changes none")
+            for scenario_id in set(item.changes) & set(item.removes):
+                raise PlanInvalid(f"item {item.id} both changes and removes {scenario_id}")
             for dependency in item.depends_on:
                 if dependency not in item_ids:
                     raise PlanInvalid(f"item {item.id} depends on unknown item {dependency!r}")
@@ -124,7 +132,40 @@ class Plan(_Frozen):
             if scenario_id not in owners:
                 raise PlanInvalid(f"scenario {scenario_id} is not owned by any item")
         self.items_in_dependency_order()  # raises on cycles
+        removed_by: dict[str, str] = {}
+        for item in self.items_in_dependency_order():
+            for verb, scenario_id in [("changes", s) for s in item.changes] + [("removes", s) for s in item.removes]:
+                if scenario_id not in owners:
+                    raise PlanInvalid(f"item {item.id} {verb} unknown scenario {scenario_id!r}")
+                if owners[scenario_id] not in self._dependencies_of(item):
+                    raise PlanInvalid(f"item {item.id} {verb} {scenario_id}, so it must depend on its owner, "
+                                      f"{owners[scenario_id]}")
+                if scenario_id in removed_by:
+                    raise PlanInvalid(f"item {item.id} {verb} {scenario_id}, which {removed_by[scenario_id]} removes")
+                if verb == "removes":
+                    removed_by[scenario_id] = item.id
         return self
+
+    def removed_scenario_ids(self, item_ids: set[str] | None = None) -> set[str]:
+        """Scenarios that no longer apply once the given items (default: all) are built."""
+        return {scenario_id for item in self.items if item_ids is None or item.id in item_ids for scenario_id in item.removes}
+
+    @property
+    def lasting_scenarios(self) -> tuple[Scenario, ...]:
+        """What the finished app must do: every scenario no item removes."""
+        removed = self.removed_scenario_ids()
+        return tuple(scenario for scenario in self.scenarios if scenario.id not in removed)
+
+    def _dependencies_of(self, item: Item) -> set[str]:
+        """Every item that is finished before this one starts, directly or through others."""
+        found: set[str] = set()
+        waiting = list(item.depends_on)
+        while waiting:
+            dependency = waiting.pop()
+            if dependency not in found:
+                found.add(dependency)
+                waiting += self.item(dependency).depends_on
+        return found
 
     def item(self, item_id: str) -> Item:
         for item in self.items:
@@ -145,8 +186,10 @@ class Plan(_Frozen):
         raise KeyError(f"no item owns scenario {scenario_id!r}")
 
     def scenarios_for(self, item_id: str) -> tuple[Scenario, ...]:
-        owned = set(self.item(item_id).acceptance)
-        return tuple(scenario for scenario in self.scenarios if scenario.id in owned)
+        """What the item must make pass: its own scenarios, and the finished ones it changes."""
+        item = self.item(item_id)
+        wanted = {*item.acceptance, *item.changes}
+        return tuple(scenario for scenario in self.scenarios if scenario.id in wanted)
 
     def items_in_dependency_order(self) -> tuple[Item, ...]:
         """Topological order; among items whose dependencies are met, plan order wins."""
@@ -166,6 +209,72 @@ class Plan(_Frozen):
         return tuple(ordered)
 
 
+class BuiltWork(_Frozen):
+    """What ABA has built so far: each finished item, and each scenario's text as it was built. Kept in
+    the run state, because the plan may have been edited, approved, or committed since."""
+
+    items: dict[str, Item] = {}
+    scenarios: dict[str, Scenario] = {}
+
+    def with_item(self, plan: Plan, item_id: str) -> "BuiltWork":
+        built = {scenario.id: scenario for scenario in plan.scenarios_for(item_id)}
+        return BuiltWork(items={**self.items, item_id: plan.item(item_id)}, scenarios={**self.scenarios, **built})
+
+
+def find_undeclared_changes(built: BuiltWork, current: Plan) -> list[str]:
+    """What `current` alters about finished work without saying so. Nothing would build such a change, so
+    it's refused."""
+    current_items = {item.id: item for item in current.items}
+    current_scenarios = {scenario.id: scenario for scenario in current.scenarios}
+    declared = {scenario_id: item.id for item in current.items if item.id not in built.items for scenario_id in item.changes}
+    findings = []
+    for item_id, item in built.items.items():
+        if item_id not in current_items:
+            findings.append(f"item {item_id} is already built, so it can't be dropped from the plan")
+            continue
+        findings += [f"item {item_id} is already built, so its `{field}` can't change (it was "
+                     f"[{', '.join(getattr(item, field))}]); use a new item"
+                     for field in ("acceptance", "changes", "removes")
+                     if set(getattr(current_items[item_id], field)) != set(getattr(item, field))]
+    gone = {scenario_id for item in built.items.values() for scenario_id in item.removes}
+    for scenario_id, scenario in built.scenarios.items():
+        if scenario_id in gone:
+            continue
+        if scenario_id not in current_scenarios:
+            findings.append(f"scenario {scenario_id} is already built, so it can't be dropped from the plan; to change what "
+                            "the app does, edit its text and list it under `changes` of a new item; to take the feature "
+                            "out, keep it and list it under `removes`")
+        elif current_scenarios[scenario_id] != scenario and scenario_id not in declared:
+            findings.append(f"scenario {scenario_id} is already built and its text changed, but no new item lists it: add "
+                            f"`changes: [{scenario_id}]` to the item that changes it")
+        elif current_scenarios[scenario_id] == scenario and scenario_id in declared:
+            findings.append(f"item {declared[scenario_id]} lists {scenario_id} under `changes`, but the scenario's text is the "
+                            "same as before: write what will be different, or take it off the list")
+    return findings
+
+
+def describe_declared_changes(built: BuiltWork, current: Plan) -> list[str]:
+    """What the new items change about the finished app, for the user to read before approving."""
+    new_items = [item for item in current.items if item.id not in built.items]
+    removals = [f"{scenario_id} ({current.scenario(scenario_id).description}) goes away, by {item.id} {item.title}"
+                for item in new_items for scenario_id in item.removes if scenario_id in built.scenarios]
+    return removals + [
+        f"{scenario_id} ({built.scenarios[scenario_id].description}), by {item.id} {item.title}\n"
+        + "\n".join(_describe_difference(built.scenarios[scenario_id], current.scenario(scenario_id)))
+        for item in new_items for scenario_id in item.changes if scenario_id in built.scenarios
+    ]
+
+
+def _describe_difference(before: Scenario, after: Scenario) -> list[str]:
+    lines = []
+    for field in ("description", "steps", "expected"):
+        old, new = getattr(before, field), getattr(after, field)
+        if old != new:
+            old, new = (" / ".join(value) if isinstance(value, tuple) else " ".join(value.split()) for value in (old, new))
+            lines += [f"  {field} today: {old}", f"  {field} after: {new}"]
+    return lines
+
+
 FINAL_ITEM_DESCRIPTION = """\
 Every planned item is done. ABA's final check (a fresh checkout with install and build, the unit
 tests, every acceptance scenario, a start/stop smoke test, the packaged run with docker compose,
@@ -178,7 +287,7 @@ def final_item(plan: Plan) -> Item:
     """The synthetic item for the final pass: it answers for every scenario in the plan."""
     return Item(
         id=FINAL_ITEM_ID, title="Final pass", description=FINAL_ITEM_DESCRIPTION,
-        acceptance=tuple(scenario.id for scenario in plan.scenarios),
+        acceptance=tuple(scenario.id for scenario in plan.lasting_scenarios),
     )
 
 
@@ -201,6 +310,7 @@ def render_schema() -> str:
 # Loads `aba/plan.yaml` and ties the user's approval to the plan's exact content.
 
 PLAN_FILE = Path("aba/plan.yaml")
+STATE_FILE = Path("aba/state.json")  # the run state, committed with every step (see run_state.py)
 # The app's workbench setup, written during planning and approved with the plan (see runtime.py).
 WORKBENCH_DOCKERFILE = Path("aba/workbench.Dockerfile")
 HASHED_DOCUMENT_DIRECTORIES: tuple[Path, ...] = (Path("docs/architecture"), Path("docs/product"))
@@ -280,7 +390,15 @@ class WorkingTreeFiles:
 
 
 def load_plan(repo_root: Path) -> Plan:
-    document = read_plan_document(repo_root)
+    return _validate_plan(read_plan_document(repo_root))
+
+
+def parse_plan(text: str) -> Plan:
+    """A plan from its YAML text, e.g. as it was in an earlier commit."""
+    return _validate_plan(_parse_plan_text(text))
+
+
+def _validate_plan(document: dict) -> Plan:
     try:
         return Plan.model_validate(document)
     except ValidationError as error:

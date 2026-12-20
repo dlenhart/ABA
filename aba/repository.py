@@ -7,8 +7,18 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from aba.plan import PLAN_PATHS, compute_plan_hash
+from aba.plan import (
+    FINAL_ITEM_ID,
+    PLAN_FILE,
+    PLAN_PATHS,
+    STATE_FILE,
+    BuiltWork,
+    PlanInvalid,
+    compute_plan_hash,
+    parse_plan,
+)
 from aba.policy_gate import Role
+from aba.run_state import ItemStatus, RunState
 from aba.runtime import PROTECTED_FILES, READ_ONLY_IN_WORKBENCH, repo_identity
 from aba.verify import (
     GIT_EXECUTION_TARGETS,
@@ -229,6 +239,8 @@ class HardenedGit:
 
     def diff_since(self, commit: str, excluded: tuple[str, ...] = ()) -> str:
         """Diff from `commit` to HEAD, leaving out `excluded` paths (e.g. the driver's own aba/)."""
+        # TODO: a `.gitattributes` the coder wrote can hide code from the reviewer as "binary" here.
+        # `--text` would fix that but prints real binaries (images) in full.
         pathspecs = [f":(exclude){path}" for path in excluded]
         return self._git("diff", "--no-ext-diff", "--no-textconv", commit, "HEAD", "--", ".", *pathspecs)
 
@@ -249,12 +261,13 @@ class HardenedGit:
         return self._git("ls-tree", "-r", "--name-only", "-z", commit, "--", directory).split("\0")[:-1] or []
 
     def diff_against(self, commit: str, paths: tuple[str, ...]) -> str:
-        """The working tree against `commit` for `paths`; untracked files there are shown whole."""
-        diff = self._git("diff", "--no-ext-diff", "--no-textconv", commit, "--", *paths)
+        """The working tree against `commit` for `paths`; untracked files there are shown whole. `--text`,
+        because a `.gitattributes` an agent wrote could otherwise hide a change as "binary"."""
+        diff = self._git("diff", "--text", "--no-ext-diff", "--no-textconv", commit, "--", *paths)
         untracked = self._git("ls-files", "--others", "--exclude-standard", "-z", "--", *paths).split("\0")
         for relative_path in filter(None, untracked):
             diff += self._git_allowing_exit_one(
-                "diff", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null", relative_path
+                "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null", relative_path
             )
         return diff
 
@@ -361,6 +374,25 @@ class CommitFiles:
 
     def list_under(self, directory: str) -> list[str]:
         return self._git.files_at(self._commit, directory)
+
+
+def load_built_work(git: HardenedGit, state: RunState) -> BuiltWork:
+    """What the run state says was built. State from before ABA recorded it is filled in from the newest
+    plan committed with a run state that still loads."""
+    done = [item_id for item_id, item in state.items.items() if item.status is ItemStatus.DONE and item_id != FINAL_ITEM_ID]
+    if state.built.items or not done:
+        return state.built
+    for commit in git.commits_touching((STATE_FILE.as_posix(),)):
+        plan_bytes = git.file_bytes_at(commit, PLAN_FILE.as_posix())
+        try:
+            plan = parse_plan((plan_bytes or b"").decode("utf-8"))
+            built = BuiltWork()
+            for item_id in done:
+                built = built.with_item(plan, item_id)
+            return built
+        except (PlanInvalid, KeyError):
+            continue  # edited badly, or before an item existed; an older commit may do
+    return BuiltWork()
 
 
 def find_last_approved_commit(git: HardenedGit, repo_root: Path, plan_hash: str) -> str | None:

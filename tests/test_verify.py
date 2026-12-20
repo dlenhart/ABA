@@ -466,6 +466,13 @@ def test_qa_writing_other_item_tests_raises():
         check_step_changes(Role.QA, "I1", ["tests/acceptance"], ["tests/acceptance/I2/x.spec.ts"])
 
 
+def test_qa_may_update_finished_items_tests_but_not_the_runner():
+    check_step_changes(Role.QA, "I3", ["tests/acceptance"], ["tests/acceptance/I1/x.spec.ts"], ("I1",))
+    for path in ("tests/acceptance/I2/x.spec.ts", "tests/acceptance/playwright.config.ts"):
+        with pytest.raises(IntegrityViolation):
+            check_step_changes(Role.QA, "I3", ["tests/acceptance"], [path], ("I1",))
+
+
 def test_qa_touching_source_raises():
     with pytest.raises(IntegrityViolation):
         check_step_changes(Role.QA, "I1", [], ["src/app.py"])

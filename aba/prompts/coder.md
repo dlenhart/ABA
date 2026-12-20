@@ -11,6 +11,10 @@ It is done when these acceptance scenarios pass:
 
 $scenarios
 
+What the plan says this item does to the finished app:
+
+$effect_on_finished_app
+
 ## Before you write code
 
 1. Read the plan's design: `docs/architecture/` (overview and decision records) and
@@ -61,6 +65,9 @@ Your final message's first line must be exactly one of:
     STATUS: NEEDS_HUMAN <reason>
 
 Use `NEEDS_HUMAN` only for credentials or secrets you don't have, a paid external service, or a
-conflict that can't be resolved without changing the plan. Then briefly describe what you built,
+conflict that can't be resolved without changing the plan. Everything else is yours to solve. In
+particular, an acceptance test of an earlier item that this item makes outdated is not a conflict: keep
+what the earlier scenario promises wherever this item allows it, say in your message which test is
+outdated and why, and QA will update it. Then briefly describe what you built,
 how you addressed each earlier finding, and add a `## Decisions` section listing any decision the
 plan didn't make for you (what, why, alternatives).

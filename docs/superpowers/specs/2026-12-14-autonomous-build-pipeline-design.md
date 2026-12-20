@@ -28,8 +28,8 @@ main quality control: anything missing from the approved plan is the plan's gap,
 
 ## Non-goals (v1)
 
-- **Existing apps.** v1 builds new apps in a fresh repo only. Adding features to an existing
-  codebase is deferred.
+- **Codebases ABA didn't build.** Apps ABA built can be changed since Plan 11 (2026-12-20, see
+  `docs/superpowers/plans/2026-12-20-plan-11-features.md`); others have no scenarios or tests to protect them.
 - **Mobile and desktop apps (pinned for later).** iOS/macOS builds need Xcode and the simulator on
   the host. Because Claude now runs on the host, this is more reachable later, but it needs its own
   guardrail design since build commands couldn't go through the workbench container.
@@ -210,7 +210,8 @@ aba/workbench.Dockerfile    # optional: what the app's workbench needs beyond AB
   workbench)
 - `package` (web and API apps; added in Plan 4): the `docker-compose.yml` service that is the app
   and the port it listens on, so the final pass can test the packaged app
-- `items`: id, title, description, `depends_on`, and `acceptance` (list of scenario ids)
+- `items`: id, title, description, `depends_on`, `acceptance` (list of scenario ids), and, for work on a
+  finished app, `changes` and `removes` (finished scenarios it alters or ends)
 - `scenarios`: id, description, steps, expected result
 
 The exact schema is the builder's to define; it must be versioned and validated by the driver.
@@ -343,6 +344,7 @@ A Python program on the host, the only thing that decides what happens next.
 PENDING → CODING → REVIEW → QA → DONE
              ▲        │       │
              └────────┴───────┘   (findings/failures → back to CODING, round += 1)
+QA → TEST_REVIEW → DONE   (when QA changed finished items' tests; a refusal goes back to CODING)
 any state → BLOCKED   (round limit exceeded, or a role reports NEEDS_HUMAN)
 ```
 
@@ -468,8 +470,8 @@ it is local, from what `claude -p --output-format json` already returns. `REPORT
   - **Playwright drift:** before acceptance tests, the installed `@playwright/test` version is
     compared with `$ABA_PLAYWRIGHT_VERSION`; a mismatch fails with a clear finding for the coder.
   - **Ownership:** the coder owns all dependencies (test dependencies included); the acceptance
-    runner's configuration directly under `tests/acceptance/` comes from planning (Plan 5); QA only
-    writes `tests/acceptance/<item>/` and sends test output to `/tmp`.
+    runner's configuration directly under `tests/acceptance/` comes from planning (Plan 5); QA
+    writes `tests/acceptance/<item>/`, may update finished items' tests there (Plan 11), and sends test output to `/tmp`.
 - **Acceptance tests count only from their owner's folder:** a scenario's test must report a
   location (JUnit `file`, else `classname`) under `tests/acceptance/<owner item>/`.
 - **Quiesce (built in Plan 3):** after every agent call and before every gate, ABA kills every
@@ -508,10 +510,11 @@ tiny sample plan end to end with real Claude and a real workbench.
 - QA's scenario tests accumulate, so later items also re-run earlier items' scenarios (regression).
 - **Acceptance tests are protected.** They live under one directory (e.g. `tests/acceptance/`). The
   coder can't edit it (permission rule + post-step check). When an item goes DONE, its acceptance
-  tests are hashed and frozen like the plan.
+  tests are kept. Since Plan 11, QA may update one that a later item makes outdated: none may disappear, and
+  a separate test review judges every such change.
 - **QA's tests are reviewed.** The reviewer's input includes QA's test diff from the previous round
-  and checks each test against its scenario text. QA may revise its own tests for the current item
-  only, and reports per scenario whether a failure is in the app or in its test.
+  and checks each test against its scenario text. QA may revise its own tests for the current item,
+  and reports per scenario whether a failure is in the app or in its test.
 - `NEEDS_HUMAN` is for: credentials or secrets, paid external services, or a conflict that would
   require changing the plan's scope. It stops the run like a stuck item.
 
@@ -697,7 +700,7 @@ From the agent harness engineering review:
 Earlier items:
 
 - Mobile and desktop targets (host-side Xcode; needs its own guardrail design).
-- Features on existing apps.
+- Features on codebases ABA didn't build.
 - Park-and-continue mode for stuck items.
 - Auto-wait for the usage window to reset.
 - Parallel items.

@@ -528,6 +528,39 @@ def test_approve_dry_run_shows_and_stamps_nothing(planned_repo, capsys):
     assert load_plan(planned_repo).approved is None
 
 
+def test_check_and_approve_show_what_a_feature_changes(planned_repo, capsys):
+    from aba.run_state import ItemState, ItemStatus, RunState, save_run_state
+    from tests.helpers import edit_plan
+
+    run_git(planned_repo, "add", "-A")
+    items = {item.id: ItemState(status=ItemStatus.DONE, round=1) for item in load_plan(planned_repo).items}
+    save_run_state(planned_repo, RunState(run_id="r", items={**items, "final": ItemState(status=ItemStatus.DONE)}))
+    run_git(planned_repo, "add", "-A")
+    run_git(planned_repo, "commit", "-q", "-m", "built")
+
+    def change_s1(document):
+        document["scenarios"][0]["expected"] = "Something new"
+
+    edit_plan(planned_repo, change_s1)
+    assert cli.main(["check", str(planned_repo)]) == 1
+    assert "changes: [S1]" in capsys.readouterr().err
+    assert cli.main(["approve", str(planned_repo), "--yes"]) == 1
+    assert "changes: [S1]" in capsys.readouterr().err
+    last = load_plan(planned_repo).items[-1].id
+    edit_plan(planned_repo, lambda d: d["items"].append(
+        {"id": "I9", "title": "New look", "description": "d", "depends_on": [last], "acceptance": [], "changes": ["S1"]}))
+    assert cli.main(["check", str(planned_repo)]) == 0
+    assert "This changes what the app does today" in capsys.readouterr().out
+    assert cli.main(["approve", str(planned_repo), "--dry-run"]) == 0
+    assert "expected after: Something new" in capsys.readouterr().out
+
+
+def test_check_with_an_unreadable_state_is_one_line(planned_repo, capsys):
+    (planned_repo / "aba/state.json").write_text("{not json")
+    assert cli.main(["check", str(planned_repo)]) == 1
+    assert capsys.readouterr().err.startswith("aba: aba/state.json can't be read")
+
+
 def test_status_of_an_unreadable_state_is_one_line(tmp_path, capsys):
     repo = make_checkable_repo(tmp_path / "repo").resolve()
     approve_plan(repo)

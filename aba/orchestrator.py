@@ -37,6 +37,7 @@ from aba.plan import (
     PlanChangedSinceApproval,
     PlanInvalid,
     compute_plan_hash,
+    find_undeclared_changes,
     require_approved_plan,
 )
 from aba.policy_gate import (
@@ -46,8 +47,16 @@ from aba.policy_gate import (
     build_permission_settings,
     write_permission_settings,
 )
-from aba.repository import ControlDirectory, RunLock, default_control_root, open_trusted_repository, run_lock_path
+from aba.repository import (
+    ControlDirectory,
+    RunLock,
+    default_control_root,
+    load_built_work,
+    open_trusted_repository,
+    run_lock_path,
+)
 from aba.run_state import (
+    MAX_STEP_ATTEMPTS,
     ItemState,
     ItemStatus,
     NextStep,
@@ -91,8 +100,11 @@ from aba.verify import (
     GateResult,
     IntegrityViolation,
     check_denials,
+    check_no_test_disappeared,
     check_step_changes,
+    read_acceptance_test_names,
     run_acceptance_gate,
+    run_baseline_check,
     run_final_check,
     run_unit_test_gate,
 )
@@ -105,6 +117,7 @@ DECISIONS_FILE = Path("aba/decisions.md")
 BLOCKED_FILE = Path("aba/BLOCKED.md")
 REPORT_FILE = Path("aba/REPORT.md")
 DRIVER_OWNED_DIRECTORY = "aba"
+OLD_TESTS_DIFF_SUFFIX = "old-tests.patch"
 
 
 class RunOutcome(StrEnum):
@@ -179,6 +192,10 @@ class Driver:
             state = new_run_state(self._plan, self._clock().strftime("%Y%m%d-%H%M%S"))
             state = self._save_and_commit(state, f"aba: start run {state.run_id}")
         else:
+            state = state.model_copy(update={"built": load_built_work(self._git, state)})
+            undeclared = find_undeclared_changes(state.built, self._plan)
+            if undeclared:
+                raise PlanInvalid("; ".join(undeclared))
             state = self._reconcile_with_plan(state)
         self._state = state
         self._log = CallLog(self._repo / RUNS_DIRECTORY / state.run_id)
@@ -215,6 +232,9 @@ class Driver:
             if step is None:
                 return RunOutcome.ALL_ITEMS_DONE
             try:
+                if state.needs_baseline_check:
+                    state = self._run_baseline_check(state, step.item_id)
+                    continue
                 state = self._run_final_check(state) if step.is_final_check else self._run_step(state, step)
             except _UsageLimitReached:
                 return RunOutcome.USAGE_LIMIT
@@ -261,8 +281,36 @@ class Driver:
         final = state.items.get(FINAL_ITEM_ID)
         if final is not None and final.status is ItemStatus.DONE and set(added) - {FINAL_ITEM_ID}:
             # New work since the final pass: it must run again over the whole app.
-            added[FINAL_ITEM_ID] = ItemState(unblock_count=final.unblock_count)
+            added[FINAL_ITEM_ID] = ItemState()
+            return self._start_feature_build(state, added)
+        if state.feature_items:  # added while a feature is still being built: part of the same build
+            state = state.model_copy(update={"feature_items": (*state.feature_items, *self._in_plan_order(added))})
         return state.model_copy(update={"items": {**state.items, **added}})
+
+    def _start_feature_build(self, state: RunState, added: dict[str, ItemState]) -> RunState:
+        """New items on a finished app: a run of its own, so its calls, decisions, and report are about
+        this work. The baseline check comes first."""
+        started = state.model_copy(update={
+            "run_id": self._clock().strftime("%Y%m%d-%H%M%S"),
+            "items": {**state.items, **added},
+            "feature_items": self._in_plan_order(added),
+            "needs_baseline_check": True,
+            "previous_run_id": state.run_id,
+            "known_tests": (),
+        })
+        return self._save_and_commit(started, f"aba: start run {started.run_id}")
+
+    def _in_plan_order(self, added: dict[str, ItemState]) -> tuple[str, ...]:
+        return tuple(item.id for item in self._plan.items if item.id in added)
+
+    def _archive_previous_run(self, run_id: str) -> None:
+        """Move what the last run wrote, and this one would mix with, into that run's folder."""
+        archive = self._repo / RUNS_DIRECTORY / run_id
+        archive.mkdir(parents=True, exist_ok=True)
+        for relative_path, archived_name in ((DECISIONS_FILE, "decisions.md"), (REPORT_FILE, "REPORT.md"),
+                                             (ROUNDS_DIRECTORY / FINAL_ITEM_ID, "final-rounds")):
+            if (self._repo / relative_path).exists():
+                (self._repo / relative_path).rename(archive / archived_name)
 
     def _refuse_if_dirty(self) -> None:
         if self._git.is_dirty():
@@ -270,6 +318,43 @@ class Driver:
                 f"{self._repo} has uncommitted changes; commit them before running ABA: "
                 + ", ".join(self._git.changed_files()[:10])
             )
+
+    def _run_baseline_check(self, state: RunState, first_item_id: str) -> RunState:
+        """Before work on a finished app: does it still pass its own tests? No agent is called. A failure
+        doesn't stop the run; the first item's coder gets it as a finding and fixes it. Marked in progress
+        like a step, so a crash partway is recovered like one."""
+        marker = StepMarker(item_id=first_item_id, round=0, role=Role.QA)
+        state = self._save_and_commit(state.model_copy(update={"in_progress": marker}), "aba: begin baseline check")
+        removed = self._plan.removed_scenario_ids(set(_finished_items(state)))
+        # A scenario this run changes is still met the old way, so only its test has to pass.
+        scenario_ids = tuple(scenario_id for item_id in _finished_items(state)
+                             for scenario_id in self._plan.item(item_id).acceptance if scenario_id not in removed)
+        gates, known_tests = (), ()
+        for attempt in range(1, MAX_STEP_ATTEMPTS + 1):
+            try:
+                self._workbench.ensure_running()
+                gates, known_tests = run_baseline_check(self._workbench, self._plan, scenario_ids)
+                break
+            except (FinalCheckError, WorkbenchUnavailable) as error:
+                # Says nothing about the app, so the coder isn't told it's broken; every item is still
+                # checked against the earlier scenarios.
+                print(f"aba: the baseline check could not run (attempt {attempt}): {error}", file=sys.stderr)
+        self._check_after_gate(set(), Outcome.STEP_FAILED, "")
+        if state.previous_run_id is not None:
+            self._archive_previous_run(state.previous_run_id)
+        failed = [gate for gate in gates if not gate.passed]
+        if failed:
+            parts = [f"# {first_item_id} round 0: baseline -> failed", "",
+                     "Before this item started, the finished app already failed some of its own checks, probably because it "
+                     "was edited after it was built. Fix this as part of the item, without undoing edits that don't "
+                     "conflict with docs/product/spec.md.", ""]
+            for gate in failed:
+                parts += [gate.summary, "", "```", gate.details.strip(), "```", ""]
+            self._write_repo_file(ROUNDS_DIRECTORY / first_item_id / "0-baseline.md", "\n".join(parts).rstrip() + "\n")
+        state = state.model_copy(update={
+            "needs_baseline_check": False, "known_tests": known_tests, "in_progress": None, "previous_run_id": None})
+        outcome = "could not run" if not gates else "failed" if failed else "passed"
+        return self._save_and_commit(state, f"aba: baseline check -> {outcome}")
 
     # One step
 
@@ -279,7 +364,7 @@ class Driver:
         item_state = state.items[step.item_id]
         round_number = item_state.round
         role = step.role
-        label = f"{step.item_id} r{round_number} {role}"
+        label = f"{step.item_id} r{round_number} {step.name}"
 
         invocation, review_diff_path = self._prepare_call(state, step, round_number)
         state = state.model_copy(
@@ -311,7 +396,7 @@ class Driver:
         removed_after_gate: list[str] = []
         agent_files: set[str] = set()
         if failure is None:
-            failure, agent_files = self._check_step(role, step.item_id, result)
+            failure, agent_files = self._check_step(role, step.item_id, result, _finished_items(state))
         if failure is not None:
             self._discard_step_changes()
             outcome, reason, gate = Outcome.STEP_FAILED, failure, None
@@ -319,8 +404,14 @@ class Driver:
             outcome, reason, gate = self._judge(state, step, result)
             if outcome is not Outcome.STEP_FAILED:
                 outcome, reason, removed_after_gate = self._check_after_gate(agent_files, outcome, reason)
+            if outcome is Outcome.QA_PASSED and (
+                self._old_tests_diff(state, step.item_id) or self._changed_scenarios_with_untouched_tests(state, step.item_id)
+            ):
+                outcome = Outcome.QA_PASSED_OLD_TESTS_CHANGED
 
-        self._write_findings(step, round_number, item_state.step_attempts, outcome, result, reason, gate, removed_after_gate)
+        # After QA's last attempt the next reader is the coder, who looks for the round's plain file.
+        is_qa_retry = outcome is Outcome.QA_TESTS_REJECTED and item_state.test_rejections + 1 < MAX_STEP_ATTEMPTS
+        self._write_findings(step, round_number, is_qa_retry, outcome, result, reason, gate, removed_after_gate)
         if result is None:
             self._log.append(record_for_failed_call(
                 run_id=state.run_id, item_id=step.item_id, round=round_number, role=str(role),
@@ -333,6 +424,10 @@ class Driver:
                 self._append_decisions(label, decisions)
 
         state = apply_outcome(state, step.item_id, outcome, reason)
+        if step.item_id != FINAL_ITEM_ID and state.items[step.item_id].status is ItemStatus.DONE:
+            state = state.model_copy(update={
+                "known_tests": read_acceptance_test_names(self._workbench) or state.known_tests,
+                "built": state.built.with_item(self._plan, step.item_id)})
         self._write_stop_reports(state, step.item_id, None)
         state = state.model_copy(update={"in_progress": None})
         return self._save_and_commit(state, f"aba: {label} -> {outcome}")
@@ -343,7 +438,14 @@ class Driver:
         existing_diff = ROUNDS_DIRECTORY / step.item_id / f"{round_number}-diff.patch"
         if role is Role.QA and (self._repo / existing_diff).is_file():
             review_diff_path = existing_diff.as_posix()
-        if role is Role.REVIEWER:
+        if step.is_test_review:
+            diff_path = ROUNDS_DIRECTORY / step.item_id / f"{round_number}-{OLD_TESTS_DIFF_SUFFIX}"
+            untouched = self._changed_scenarios_with_untouched_tests(state, step.item_id)
+            note = (f"# The plan changes {', '.join(untouched)}, but QA left the tests in the owning items' folders as they "
+                    "were.\n\n" if untouched else "")
+            self._write_repo_file(diff_path, note + self._old_tests_diff(state, step.item_id))
+            review_diff_path = diff_path.as_posix()
+        elif role is Role.REVIEWER:
             base = state.items[step.item_id].base_commit
             diff_path = ROUNDS_DIRECTORY / step.item_id / f"{round_number}-diff.patch"
             self._write_repo_file(diff_path, self._git.diff_since(base, excluded=(DRIVER_OWNED_DIRECTORY,)))
@@ -363,14 +465,15 @@ class Driver:
                 round=round_number,
                 scenarios=self._scenarios(step.item_id),
                 workbench_name=self._workbench.name,
-                prior_findings=self._prior_findings(step.item_id, round_number, role),
+                prior_findings=self._prior_findings(step, round_number),
                 review_diff_path=review_diff_path,
                 user_guidance=self._guidance(state, step.item_id),
+                is_test_review=step.is_test_review,
             ),
             self._plan,
         )
         reference = self._control.archive_instructions(state.run_id, instructions_path.read_text(encoding="utf-8"))
-        self._log.save_prompt(role, prompt, reference)
+        self._log.save_prompt(step.name, prompt, reference)
         invocation = AgentInvocation(
             prompt=prompt,
             working_directory=self._repo,
@@ -390,7 +493,24 @@ class Driver:
             return result, f"agent call failed: {result.final_text[:500]}"
         return result, None
 
-    def _check_step(self, role: Role, item_id: str, result: ClaudeResult) -> tuple[str | None, set[str]]:
+    def _changed_scenarios_with_untouched_tests(self, state: RunState, item_id: str) -> tuple[str, ...]:
+        """Scenarios the item changes whose owner's tests are as they were: the old test may pass without
+        proving the new result."""
+        base = state.items[item_id].base_commit
+        return tuple(
+            scenario_id for scenario_id in self._plan.item(item_id).changes
+            if base and not self._git.diff_against(
+                base, (f"{ACCEPTANCE_TEST_DIRECTORY}/{self._plan.owner_of(scenario_id)}",))
+        )
+
+    def _old_tests_diff(self, state: RunState, item_id: str) -> str:
+        """What QA changed, since the item started, in the tests of items finished before it."""
+        directories = tuple(f"{ACCEPTANCE_TEST_DIRECTORY}/{finished}" for finished in _finished_items(state))
+        base = state.items[item_id].base_commit
+        return self._git.diff_against(base, directories) if directories and base else ""
+
+    def _check_step(self, role: Role, item_id: str, result: ClaudeResult,
+                    finished_item_ids: tuple[str, ...]) -> tuple[str | None, set[str]]:
         """Policy and integrity checks on what the step changed.
 
         Returns (failure reason or None, the files the agent changed).
@@ -403,7 +523,7 @@ class Driver:
             # discard can still be checked against the pre-step baseline.
             self._guard.verify(allowed)
             changed_files = self._git.changed_files(allowed=allowed)
-            check_step_changes(role, item_id, changed, changed_files)
+            check_step_changes(role, item_id, changed, changed_files, finished_item_ids)
             leaking = self._files_containing_secrets(changed_files)
             if leaking:
                 return f"wrote a service password into {', '.join(leaking)}; read it from the environment instead", set()
@@ -458,6 +578,9 @@ class Driver:
             qa_status = parse_qa_status(result.final_text)
             self._workbench.quiesce()
             gate = run_acceptance_gate(self._workbench, self._plan, self._scenarios_to_check(state, step.item_id))
+            gate = self._check_old_tests(gate, state, step.item_id)
+            if qa_status is QaStatus.PASS and gate.is_only_about_tests:
+                return Outcome.QA_TESTS_REJECTED, gate.summary, gate
             passed = gate.passed and qa_status is QaStatus.PASS
             return (Outcome.QA_PASSED if passed else Outcome.QA_FAILED), gate.summary, gate
         except StatusLineUnreadable as error:
@@ -466,6 +589,21 @@ class Driver:
         except WorkbenchUnavailable as error:
             self._discard_step_changes()
             return Outcome.STEP_FAILED, f"workbench unavailable: {error}", None
+
+    def _check_old_tests(self, gate: GateResult, state: RunState, item_id: str) -> GateResult:
+        if not gate.passed:
+            return gate
+        if self._old_tests_diff(state, item_id):  # otherwise a missing name isn't QA's doing
+            return check_no_test_disappeared(gate, state.known_tests, read_acceptance_test_names(self._workbench) or (),
+                                             self._plan, self._plan.item(item_id))
+        untouched = self._changed_scenarios_with_untouched_tests(state, item_id)
+        if untouched and state.items[item_id].test_rejections == 0:
+            # Asked once. If QA stands by the old tests, the test review decides.
+            return GateResult(False, f"{gate.summary}, but the tests of changed scenarios are as they were",
+                              f"This item changes {', '.join(untouched)}, but their tests weren't updated, so nothing shows the "
+                              "new expected result. Update them where they are, or say exactly which existing check already "
+                              "proves the new result.", gate.scenario_outcomes, is_only_about_tests=True)
+        return gate
 
     def _guidance(self, state: RunState, item_id: str) -> str | None:
         """What the user wrote when unblocking the item (the archived BLOCKED.md), if anything."""
@@ -478,7 +616,7 @@ class Driver:
         return final_item(self._plan) if item_id == FINAL_ITEM_ID else self._plan.item(item_id)
 
     def _scenarios(self, item_id: str) -> tuple[Scenario, ...]:
-        return self._plan.scenarios if item_id == FINAL_ITEM_ID else self._plan.scenarios_for(item_id)
+        return self._plan.lasting_scenarios if item_id == FINAL_ITEM_ID else self._plan.scenarios_for(item_id)
 
     # The final pass
 
@@ -533,8 +671,19 @@ class Driver:
             text = render_blocked(item_id, item_state.blocked_reason or "", rounds, summary, self._repo.name)
             self._write_repo_file(BLOCKED_FILE, text)
         elif item_id == FINAL_ITEM_ID and item_state.status is ItemStatus.DONE and final is not None:
-            text = render_report(self._plan, state, final, self._decisions_for_report(), summary, self._repo.name)
+            text = render_report(self._plan, state, final, self._decisions_for_report(), summary, self._repo.name,
+                                 self._old_test_diff_paths(state))
             self._write_repo_file(REPORT_FILE, text)
+
+    def _old_test_diff_paths(self, state: RunState) -> list[str]:
+        """The diff of old tests that passed its test review, for each item of this run that updated any."""
+        found = []
+        for item_id in state.feature_items or tuple(item.id for item in self._plan.items):
+            directory = self._repo / ROUNDS_DIRECTORY / item_id
+            accepted = [record.round for record in read_round_records(directory)
+                        if record.step == "test-review" and record.outcome == Outcome.REVIEW_PASSED]
+            found += [(directory / f"{accepted[-1]}-{OLD_TESTS_DIFF_SUFFIX}").relative_to(self._repo).as_posix()] if accepted else []
+        return found
 
     def _decisions_for_report(self) -> str:
         path = self._repo / DECISIONS_FILE
@@ -562,33 +711,36 @@ class Driver:
 
     def _scenarios_to_check(self, state: RunState, item_id: str) -> tuple[str, ...]:
         """The item's scenarios plus every finished item's, so regressions fail this item."""
-        done_items = [done_id for done_id, done_state in state.items.items() if done_state.status is ItemStatus.DONE]
-        scenario_ids = [scenario.id for scenario in self._plan.scenarios_for(item_id)]
-        for done_item in done_items:
-            scenario_ids += [scenario.id for scenario in self._plan.scenarios_for(done_item)]
-        return tuple(scenario_ids)
+        item_ids = (item_id, *_finished_items(state))
+        scenario_ids = [scenario.id for built_id in item_ids for scenario in self._plan.scenarios_for(built_id)]
+        removed = self._plan.removed_scenario_ids(set(item_ids))
+        return tuple(scenario_id for scenario_id in dict.fromkeys(scenario_ids) if scenario_id not in removed)
 
     # Findings, decisions, records
 
-    def _prior_findings(self, item_id: str, round_number: int, role: Role) -> str:
-        directory = self._repo / ROUNDS_DIRECTORY / item_id
+    def _prior_findings(self, step: NextStep, round_number: int) -> str:
+        directory = self._repo / ROUNDS_DIRECTORY / step.item_id
         if not directory.is_dir():
             return ""
-        wanted = [f"{round_number - 1}-{earlier_role}.md" for earlier_role in (Role.CODER, Role.REVIEWER, Role.QA)]
-        wanted.append(f"{round_number - 1}-final-check.md")
-        failed_prefix = f"{round_number}-{role}-failed-"
+        wanted = [f"{round_number - 1}-{earlier_step}.md"
+                  for earlier_step in ("baseline", "coder", "reviewer", "qa", "test-review", "final-check")]
+        if step.is_test_review:
+            wanted.append(f"{round_number}-qa.md")  # why QA changed the tests under review
+            wanted += sorted(path.name for path in directory.glob(f"{round_number}-qa-failed-*.md"))
+        failed_prefix = f"{round_number}-{step.name}-failed-"
         paths = [directory / name for name in wanted if (directory / name).is_file()]
         paths += sorted(directory.glob(f"{failed_prefix}*.md"))
         return "\n\n".join(f"### {path.name}\n\n{path.read_text(encoding='utf-8').strip()}" for path in paths)
 
     def _write_findings(
-        self, step: NextStep, round_number: int, attempts: int, outcome: Outcome,
+        self, step: NextStep, round_number: int, is_qa_retry: bool, outcome: Outcome,
         result: ClaudeResult | None, reason: str, gate: GateResult | None, removed_after_gate: list[str],
     ) -> None:
-        name = f"{round_number}-{step.role}.md"
-        if outcome is Outcome.STEP_FAILED:
-            name = f"{round_number}-{step.role}-failed-{attempts + 1}.md"
-        parts = [f"# {step.item_id} round {round_number}: {step.role} -> {outcome}", ""]
+        name = f"{round_number}-{step.name}.md"
+        if outcome is Outcome.STEP_FAILED or is_qa_retry:
+            earlier = len(list((self._repo / ROUNDS_DIRECTORY / step.item_id).glob(f"{round_number}-{step.name}-failed-*.md")))
+            name = f"{round_number}-{step.name}-failed-{earlier + 1}.md"
+        parts = [f"# {step.item_id} round {round_number}: {step.name} -> {outcome}", ""]
         if reason:
             parts += [f"Reason: {reason}", ""]
         if gate is not None:
@@ -653,6 +805,12 @@ class Driver:
         self._guard.accept_current()
         self._git.commit_all(message)
         return state
+
+
+def _finished_items(state: RunState) -> tuple[str, ...]:
+    """Planned items that are done; `final` is ABA's own and has no tests."""
+    return tuple(item_id for item_id, item in state.items.items()
+                 if item.status is ItemStatus.DONE and item_id != FINAL_ITEM_ID)
 
 
 def _failing_sections(result: FinalCheckResult) -> str:

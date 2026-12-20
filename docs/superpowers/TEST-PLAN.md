@@ -98,6 +98,21 @@ two on Sonnet.
    - **Postgres permission errors:** the `app` role.
    - **The Playwright config** itself.
 
+## 9. `/aba:feature` (added 2026-12-20 with Plan 11; spends Claude usage)
+
+In `aba_test3`, with the plugin loaded:
+
+1. `/aba:feature let notes be up to 500 characters`
+   - **Expect:** before you're asked to approve, a table showing that S5 changes from 280 to 500, and a
+     question about accepting it. Tests that need updating are listed for information only.
+2. `approve sonnet`
+   - **Expect:** the build needs nothing from you. `git log --oneline` shows `aba: baseline check -> passed`,
+     only the new item being built, and a `test-review` step.
+   - `aba/REPORT.md` starts with "Added in this build" and links the diff of the old test. Read that diff:
+     the test should check 500 and 501 as strictly as it did 280 and 281.
+3. Then `/aba:feature pin a note to the top` (stored data and S2's order change; your notes must survive),
+   and one that removes something.
+
 ## After testing
 
 - Delete the throwaway folders (`aba_test2`, the web app) when done. To remove an app's Docker

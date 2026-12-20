@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from aba.plan import PLAN_FILE, WORKBENCH_DOCKERFILE, Plan, PlanInvalid, compute_plan_hash, load_plan
+from aba.plan import PLAN_FILE, WORKBENCH_DOCKERFILE, Item, Plan, PlanInvalid, compute_plan_hash, load_plan
 from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY, Role
 from aba.runtime import (
     COMPOSE_FILE,
@@ -237,8 +237,10 @@ def find_dangerous_git_settings(repo_root: Path) -> list[str]:
 # --- step checks ---
 # Which files each role may change in one step. A second layer behind the policy gate.
 
-def check_step_changes(role: Role, item_id: str, changed: list[str], changed_files: list[str]) -> None:
-    """Raise `IntegrityViolation` if this step changed anything its role may not.
+def check_step_changes(role: Role, item_id: str, changed: list[str], changed_files: list[str],
+                       finished_item_ids: tuple[str, ...] = ()) -> None:
+    """Raise `IntegrityViolation` if this step changed anything its role may not. QA may update the
+    tests of finished items, which the current item can make outdated; a test review follows.
 
     `changed` are integrity targets that changed; `changed_files` are repo paths git reports changed.
     """
@@ -251,8 +253,8 @@ def check_step_changes(role: Role, item_id: str, changed: list[str], changed_fil
             raise IntegrityViolation(changed)
         return
     if role is Role.QA:
-        item_directory = f"{ACCEPTANCE_TEST_DIRECTORY}/{item_id}/"
-        outside = [path for path in changed_files if not path.startswith(item_directory)]
+        directories = tuple(f"{ACCEPTANCE_TEST_DIRECTORY}/{owner}/" for owner in (item_id, *finished_item_ids))
+        outside = [path for path in changed_files if not path.startswith(directories)]
         unexpected_targets = [path for path in changed if path != ACCEPTANCE_TEST_DIRECTORY]
         if outside or unexpected_targets:
             raise IntegrityViolation(unexpected_targets + outside)
@@ -360,6 +362,9 @@ class GateResult:
     details: str
     # (scenario id, passed | failed | skipped | missing) when an acceptance report was read.
     scenario_outcomes: tuple[tuple[str, str], ...] = ()
+    # Every test passed, but the tests themselves fall short (one is untagged, skipped, or gone), so
+    # only QA can fix it.
+    is_only_about_tests: bool = False
 
 
 def run_unit_test_gate(workbench: Workbench, plan: Plan, directory: str = WORKBENCH_REPO_MOUNT) -> GateResult:
@@ -402,7 +407,7 @@ def run_acceptance_gate(
         else:
             outcomes.append((scenario_id, "passed"))
     result = _judge(report, label, missing, skipped)
-    return GateResult(result.passed, result.summary, result.details, tuple(outcomes))
+    return GateResult(result.passed, result.summary, result.details, tuple(outcomes), result.is_only_about_tests)
 
 
 def _tags_in(test_name: str, scenario_ids: tuple[str, ...]) -> set[str]:
@@ -533,7 +538,37 @@ def _judge(report: TestReport, label: str, missing_scenarios: list[str], skipped
     if missing_scenarios:
         problems.append(SCENARIO_TAG_HINT)
     problems += [f"skipped test for scenario {scenario_id}" for scenario_id in skipped_scenarios]
-    return GateResult(not problems, summary, "\n".join(problems))
+    is_only_about_tests = bool(problems) and report.ran > 0 and report.failed == 0
+    return GateResult(not problems, summary, "\n".join(problems), is_only_about_tests=is_only_about_tests)
+
+
+def read_acceptance_test_names(workbench: Workbench) -> tuple[str, ...] | None:
+    """Every test in the last acceptance report, or None when there is no usable one."""
+    try:
+        return tuple(case.name for case in parse_junit(workbench.read_report(ACCEPTANCE_REPORT) or "").cases)
+    except (UnsafeReport, ReportUnreadable):
+        return None
+
+
+def check_no_test_disappeared(gate: GateResult, known: tuple[str, ...], current: tuple[str, ...], plan: Plan,
+                              item: Item) -> GateResult:
+    """Updating old tests must not quietly lose one: every test known from finished items is still
+    there by name, except tests only about scenarios this item changes or removes."""
+    replaceable = {*item.changes, *item.removes}
+    scenario_ids = tuple(scenario.id for scenario in plan.scenarios)
+    missing = []
+    for name in sorted(set(known) - set(current)):
+        tags = _tags_in(name, scenario_ids)
+        # An untagged test, or one shared with a scenario that goes, may go with it; the test review judges.
+        is_replaceable = bool(tags & replaceable) if tags else bool(replaceable)
+        if not is_replaceable:
+            missing.append(_shorten(name, MAX_NAME_CHARACTERS))
+    if not missing or not gate.passed:
+        return gate
+    details = "\n".join(["These tests of finished items are gone. Put them back under the same names (update what they check "
+                         "only where this item makes them outdated):", *missing[:MAX_NAMED_FAILURES]])
+    return GateResult(False, f"{gate.summary}, but {len(missing)} earlier test(s) disappeared", details,
+                      gate.scenario_outcomes, is_only_about_tests=True)
 
 
 # --- compose validation ---
@@ -913,7 +948,7 @@ def run_final_check(workbench: Workbench, plan: Plan, stack: ComposeStack) -> Fi
     checkout = run_fresh_checkout(workbench, plan)
     if not checkout.passed:
         return FinalCheckResult(False, (("fresh checkout", checkout),), {}, {}, None, ())
-    every_scenario = tuple(scenario.id for scenario in plan.scenarios)
+    every_scenario = tuple(scenario.id for scenario in plan.lasting_scenarios)
     unit = run_unit_test_gate(workbench, plan, directory=FINAL_CHECKOUT)
     acceptance = run_acceptance_gate(workbench, plan, every_scenario, directory=FINAL_CHECKOUT)
     smoke = run_smoke_test(workbench, plan, FINAL_CHECKOUT)
@@ -932,6 +967,17 @@ def run_final_check(workbench: Workbench, plan: Plan, stack: ComposeStack) -> Fi
         notes=scan.notes,
         cli_service=_cli_service(plan, stack, packaged),
     )
+
+
+def run_baseline_check(workbench: Workbench, plan: Plan, scenario_ids: tuple[str, ...]) -> tuple[tuple[GateResult, ...], tuple[str, ...]]:
+    """Whether the finished app still passes its own tests before new work starts on it (the user may
+    have edited it by hand), and the names of its acceptance tests."""
+    checkout = run_fresh_checkout(workbench, plan)
+    if not checkout.passed:
+        return (checkout,), ()
+    unit = run_unit_test_gate(workbench, plan, directory=FINAL_CHECKOUT)
+    acceptance = run_acceptance_gate(workbench, plan, scenario_ids, directory=FINAL_CHECKOUT)
+    return (checkout, unit, acceptance), read_acceptance_test_names(workbench) or ()
 
 
 def run_fresh_checkout(workbench: Workbench, plan: Plan) -> GateResult:
@@ -1025,7 +1071,7 @@ def run_packaged_check(workbench: Workbench, plan: Plan, stack: ComposeStack) ->
                               "listen on 0.0.0.0, not only on localhost"), app_url
         url = f"http://{address}:{plan.package.port}"
         gate = run_acceptance_gate(
-            workbench, plan, tuple(scenario.id for scenario in plan.scenarios), directory=FINAL_CHECKOUT,
+            workbench, plan, tuple(scenario.id for scenario in plan.lasting_scenarios), directory=FINAL_CHECKOUT,
             extra_environment={"ABA_APP_URL": url}, label=f"packaged acceptance tests (ABA_APP_URL={url})",
         )
         return gate, app_url

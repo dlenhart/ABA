@@ -52,5 +52,5 @@ Approval needs the user to see what they approve, and to type the word `approve`
 
 ## 3. Continue the build
 
-Follow `${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md` from its step 1. If the user names a model
+Follow `${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md` from step 1 of "Run the build". If the user names a model
 (for example "continue with sonnet"), pass it on as that file says.

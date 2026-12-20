@@ -4,9 +4,19 @@ Updated 2026-12-20. ABA is going open source as a Claude Code plugin; see "Decid
 Plan 4 was finished 2026-12-14 (reviewed, fixed, end-to-end passed).
 Read this first, then the design: `docs/superpowers/specs/2026-12-14-autonomous-build-pipeline-design.md`.
 
-**Nothing is outstanding.** Plans 1 to 10 are done, the manual tests passed, Plan 10's review findings are
-fixed (`339824e`), and the GitHub repo is public. The small leftovers from earlier plans were fixed on
-2026-12-20 too (see "Deferred minors").
+**Resume here** (the user says "resume aba"; written 2026-12-20):
+
+1. Check `git status`: the user was about to commit all of `/aba:feature` (Plan 11) as "add /aba:feature".
+2. Next trial, by the user in `~/Desktop/current_programs/aba_test3`: `/aba:feature pin a note to the top`. It is
+   the first to change stored data: existing notes must survive, and S2 (newest first) changes. Then a trial
+   that removes something (the pin feature will do). Both spend the user's Claude usage.
+   Start Claude there with `claude --plugin-dir "<this clone>"`.
+3. After each trial, check the result from here: `git log`, `aba/REPORT.md`, and the
+   `aba/rounds/<item>/*-old-tests.patch` it links (is the test as strict as before?).
+4. Then plan todo 2 below, any database: write the plan, get a go-ahead, build.
+
+Plans 1 to 11 are built and reviewed, the GitHub repo is public, and CI passed on the last push checked
+(`55bc299`). Tests at this point: 621 fast, 20 real-Docker.
 
 **The manual test plan (`docs/superpowers/TEST-PLAN.md`) was finished 2026-12-20; the user is happy with
 the results.** Three things it didn't show: a first-time workbench image build (test 3 reused an image),
@@ -17,6 +27,49 @@ the fixed discard path in a live build (the Docker and unit tests cover it), and
 |---|---|---|---|
 | `aba_test2`, tip calculator (CLI) | 9/9 scenarios; crashed once, resumed; I3 took 3 rounds | about $2.06 | Discarding a step crashed the build; a scenario tag among several pytest parameters wasn't counted |
 | `aba_test3`, notes (web, Postgres) | 8/8, also packaged; I1 to I3 in one round each; `final` blocked once | about $2.51 | Chromium forces HTTPS for the host name `web`; failed tests weren't named in the feedback |
+
+## Todo (agreed with the user 2026-12-20)
+
+Each gets its own plan in `docs/superpowers/plans/` and a go-ahead before any code.
+
+### 1. Add features to an app ABA built: done; two more real runs suggested
+
+`/aba:feature` plans an addition, change, or removal on a finished app; plan and decisions in
+`docs/superpowers/plans/2026-12-20-plan-11-features.md`. The user's rule, which applies to everything ABA
+does: **planning is the only human step.** Planning shows what breaks; after `approve` the loop resolves the
+rest itself, old tests included.
+
+- [x] The engine adds items to a finished app (proven by hand on `aba_test3`: "delete a note", one round, $0.70).
+- [x] Plan contract (`changes`, `removes`), baseline check, QA updating old tests, test review, report, skill.
+- [x] Fresh-context review (1 Critical, 8 Important, 9 Minor), all fixed; the plan lists them.
+- [x] The plan rules tried on a copy of `aba_test3`, whose state is from an older ABA: an undeclared edit is
+      refused, a declared one is shown as today and after.
+- [x] First real run, by the user on `aba_test3` (2026-12-20): "let notes be 500 characters". Nothing was needed
+      after `approve`. One round, 4 agent calls, about $0.26, two and a half minutes; QA updated S5's old test,
+      the test review agreed, 11/11 scenarios passed. Found: the updated test kept a name saying 280, as QA was
+      told; the prompt now lets it rename a test whose scenario the plan changes.
+- [ ] "Pin a note to the top" (changes stored data and S2's order; existing notes must survive).
+- [ ] Remove something.
+
+Out of scope for now: apps ABA didn't build (no spec, plan, or acceptance tests to start from).
+
+### 2. Any database, chosen by the user
+
+**Goal:** ABA doesn't care which database an app uses; planning asks the user.
+
+Today only `postgres` and `redis` are accepted (`Service` in `aba/plan.py`), and `ServiceManager` in
+`aba/runtime.py` has each one's image, volume, health check, credentials, and URL written into it.
+
+- [ ] Ask in `/aba:plan`: which database, with a recommendation, and "none" or SQLite as real answers.
+- [ ] Decide the design. Recommended: the plan describes a service generically (image, port, data folder,
+      health command, environment, the URL variable the app reads), with ready-made presets for the common
+      ones (Postgres, Redis, MySQL/MariaDB, MongoDB). A preset alone would keep ABA choosing for the user.
+- [ ] Keep the security rules for any image: private network, no host ports, no new privileges, generated
+      passwords never in the repo. Postgres's restricted `app` role has no generic equivalent; decide what a
+      custom service gets instead, and say so in the README's security model.
+- [ ] Command-line clients in the workbench: only Postgres's and Redis's are in the base image. Others go in
+      the app's `aba/workbench.Dockerfile`.
+- [ ] Plans already approved with `postgres` or `redis` must keep working unchanged.
 
 ## What ABA is
 

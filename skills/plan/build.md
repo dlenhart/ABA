@@ -1,7 +1,34 @@
-# Run and watch a build
+# Approve, run, and watch a build
 
-Read by `/aba:plan` (after the user approves) and `/aba:resume` (to continue a build). The plan is
-already approved when you get here; ABA refuses to run one that isn't, or that changed since.
+Shared by `/aba:plan` and `/aba:feature` (from "Hand over for approval") and `/aba:resume` (from "Run
+the build").
+
+## Hand over for approval
+
+After your summary, end with exactly this choice, and nothing else to run:
+
+> **Type `approve` to approve this plan and start the build here** (or `approve sonnet` to build
+> with a specific model). Or, in a terminal:
+> `aba approve . --commit`, then `aba run .` (best for a long build you want to leave running
+> after closing this session).
+
+Wait for their answer. If they ask for changes, make them, run `aba check .` again, and offer the
+same choice. If their reply doesn't start with the word `approve`, don't treat it as approval.
+
+Only after the user types `approve`:
+
+1. Run `aba doctor`. If it reports a problem, show the fixes it gives and wait; when the user says
+   they're done, run it again. Approve nothing until it passes.
+2. Run `git config user.name` (fall back to the user's login name if it's empty), then
+   `aba approve . --yes --commit --by "<name>"`. ABA stamps the approval and commits the planning
+   files in one commit. If it refuses because other files are uncommitted, show which, and ask the
+   user whether to remove them or add them to `.gitignore`; then run it again.
+3. Continue below from step 2, with the model the user named after `approve`, if any.
+
+## Run the build
+
+The plan is already approved when you get here; ABA refuses to run one that isn't, or that changed
+since.
 
 1. Run `aba doctor`. If it reports a problem, show the fixes it gives and wait; when the user says
    they're done, run it again. Start nothing until it passes.

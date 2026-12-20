@@ -24,7 +24,8 @@ through `docker exec` into a per-app workbench container, and permission rules c
 the app's repo. See [Security model](#security-model) for what that does and doesn't protect.
 
 **Status:** v0.1, the first public release. macOS only. It builds new apps (web apps, HTTP APIs,
-and command-line tools) from scratch; it doesn't change existing codebases.
+and command-line tools) from scratch, and adds to, changes, or removes features in apps it built; it
+doesn't change other codebases.
 
 **You need:** a Mac, [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Compose 2.24
 or newer), [uv](https://docs.astral.sh/uv/), and [Claude Code](https://claude.com/claude-code) signed
@@ -43,7 +44,7 @@ Code behaviour the guardrails rely on is in
 
 Install [uv](https://docs.astral.sh/uv/) (`brew install uv`), [Docker Desktop](https://www.docker.com/products/docker-desktop/)
 (Compose 2.24 or newer), and [Claude Code](https://claude.com/claude-code), signed in. Then add the
-plugin, which gives Claude Code the `/aba:plan` and `/aba:resume` skills. In Claude Code:
+plugin, which gives Claude Code the `/aba:plan`, `/aba:feature`, and `/aba:resume` skills. In Claude Code:
 
 ```
 /plugin marketplace add dlenhart/ABA
@@ -70,7 +71,7 @@ skills without reinstalling, start Claude with `claude --plugin-dir <the clone>`
 mkdir ~/code/recipes && cd ~/code/recipes && git init
 ```
 
-ABA builds new apps only, and commits to this repo's current branch after every step.
+A new app starts in an empty repo, and ABA commits to its current branch after every step.
 
 ### 3. Plan it with `/aba:plan`
 
@@ -199,6 +200,24 @@ aba start .                      # checks docker-compose.yml, then docker compos
 
 `aba/REPORT.md` gives the URL. Plain `docker compose up --build` works too, without the check.
 
+### 7. Add, change, or remove a feature with `/aba:feature`
+
+In a finished app's repo, start Claude Code and type `/aba:feature` followed by what you want. It reads the
+app, asks about the change, and **shows what the change would alter, remove, or break before you approve**.
+That's the only step you take part in: after `approve`, ABA builds it and solves the rest itself.
+
+- **Before any agent runs,** ABA checks that the app still passes its own tests. If your own edits broke
+  something, the coder fixes it as part of the work.
+- **Only the new items are built,** and every earlier scenario is tested again along with them.
+- **Earlier tests the change makes outdated** are updated by QA. A separate reviewer then judges each update:
+  did the change require it, and does the test still check as much? `aba/REPORT.md` links the diff, because
+  agents are judging agents here, and a test that checks less than before could hide a problem.
+- **Nothing finished changes silently.** An item lists the finished scenarios it changes under `changes` and
+  the ones it takes away under `removes`. `aba check`, `aba approve`, and `aba run` refuse a plan that edits or
+  drops one without listing it, and `aba approve` shows each change as "today" and "after".
+
+ABA still stops for what no agent can supply (a key, a paid service), or when an item fails all 3 rounds.
+
 ## Usage and terms
 
 ABA runs Claude Code non-interactively (`claude -p`), many times per build, unattended, under your
@@ -250,7 +269,8 @@ the rest of your machine, and what doesn't.
 - **Every command runs in the workbench container,** never on your Mac. The repo is mounted there;
   the plan, the product and architecture docs, ABA's own files, `.git`, `.claude/`, `CLAUDE.md`, and
   the acceptance tests are mounted read-only there, and ABA checks after every step that none of
-  them changed except as allowed (QA writes its own item's tests, through Claude Code's tools).
+  them changed except as allowed (QA writes its own item's tests, and may update
+  finished items' tests that the current one makes outdated, which a second agent then reviews).
 - **The workbench is cut down:** no Linux capabilities beyond what builds as root need (no raw
   sockets), no way to gain privileges through setuid programs, at most 4096 processes and 8 GB of
   memory, and no ports published on your Mac.
@@ -320,6 +340,9 @@ dirty tree, ...). It rings the terminal bell and shows a macOS notification when
   (no need to commit that), then `aba unblock`. The item's round files and `BLOCKED.md` move to
   `aba/rounds/<item>/blocked-<n>/`, and every agent on that item gets your guidance. An unblocked
   `final` goes back to ABA's own check first, so a fix you committed is picked up without an agent.
+- **Earlier tests.** A later item, in a first build too, can make an earlier item's test outdated. QA may
+  update it in place, but no test may disappear unless its scenario is changed or removed, and a test review
+  follows. When only QA's tests are at fault (untagged, skipped, missing), QA retries without using a round.
 - **Done.** After the last item, ABA runs the final pass (below) and writes `aba/REPORT.md`: how to
   run the app, each scenario's result in the workbench and in the packaged app (a CLI's image is only
   built, not tested), the decisions the
@@ -449,7 +472,7 @@ One module per agent harness stage (see the Vocabulary section of the design):
 The plugin sits beside the package: `.claude-plugin/` holds `plugin.json` and a `marketplace.json`
 that lists this repo itself. `skills/plan/` is `/aba:plan` (`SKILL.md`; `architecture.md`, the
 architecture method adapted from the `plan-architecture` skill; `build.md`, how a build is started
-and watched; and `templates/`), and `skills/resume/` is `/aba:resume`, which uses the same `build.md`.
+and watched; and `templates/`), `skills/feature/` is `/aba:feature`, and `skills/resume/` is `/aba:resume`; both use the same `build.md`.
 
 Tests mirror the modules (`tests/test_<module>.py`; the plugin's in `tests/test_plugin.py`), with shared fakes in `tests/fakes.py` and repo
 helpers in `tests/helpers.py`. `aba/prompts/` holds the role prompts and `aba/workbench/` the workbench

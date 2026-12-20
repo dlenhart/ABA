@@ -228,3 +228,104 @@ def test_stamp_refuses_invalid_plan(repo):
     edit_plan(repo, lambda d: d.update(items=[]))
     with pytest.raises(PlanInvalid):
         stamp_approval(repo, "drew", STAMP_AT)
+
+
+# --- changing and removing finished scenarios (Plan 11) ---
+
+def add_item(**fields):
+    def change(document):
+        document["items"].append({"id": "I3", "title": "t", "description": "d", "depends_on": ["I2"], "acceptance": [], **fields})
+        if "S3" in fields.get("acceptance", ()):
+            document["scenarios"].append({"id": "S3", "description": "x", "steps": ["x"], "expected": "x"})
+    return change
+
+
+def test_item_may_only_change_a_scenario(repo):
+    edit_plan(repo, add_item(changes=["S1"]))  # I3 depends on I2, which depends on I1
+    plan = load_plan(repo)
+    assert [scenario.id for scenario in plan.scenarios_for("I3")] == ["S1"] and plan.owner_of("S1") == "I1"
+
+
+@pytest.mark.parametrize("fields, message", [
+    ({"changes": ["S9"]}, "changes unknown scenario 'S9'"),
+    ({"changes": ["S1"], "depends_on": []}, "must depend on its owner, I1"),
+    ({"removes": ["S1"]}, "needs a scenario of its own showing it's gone"),
+    ({"removes": ["S1"], "changes": ["S2"]}, "needs a scenario of its own showing it's gone"),
+    ({"acceptance": ["S3"], "changes": ["S1"], "removes": ["S1"]}, "both changes and removes S1"),
+])
+def test_bad_changes_are_refused(repo, fields, message):
+    edit_plan(repo, add_item(**fields))
+    with pytest.raises(PlanInvalid, match=message):
+        load_plan(repo)
+
+
+def test_removed_scenario_no_longer_lasts_and_cannot_be_changed_later(repo):
+    edit_plan(repo, add_item(acceptance=["S3"], removes=["S1"]))
+    plan = load_plan(repo)
+    assert [scenario.id for scenario in plan.lasting_scenarios] == ["S2", "S3"]
+    edit_plan(repo, lambda d: d["items"].append(
+        {"id": "I4", "title": "t", "description": "d", "depends_on": ["I3"], "acceptance": [], "changes": ["S1"]}))
+    with pytest.raises(PlanInvalid, match="which I3 removes"):
+        load_plan(repo)
+
+
+def built_so_far(repo, *item_ids):
+    from aba.plan import BuiltWork
+
+    built = BuiltWork()
+    for item_id in item_ids:
+        built = built.with_item(load_plan(repo), item_id)
+    return built
+
+
+def test_undeclared_and_declared_changes_to_finished_work(repo):
+    from aba.plan import describe_declared_changes, find_undeclared_changes
+
+    built = built_so_far(repo, "I1", "I2")
+    edit_plan(repo, lambda d: d["scenarios"][0].update(expected="Something new"))
+    assert "changes: [S1]" in find_undeclared_changes(built, load_plan(repo))[0]
+    assert find_undeclared_changes(built_so_far(repo), load_plan(repo)) == []  # nothing finished yet
+    edit_plan(repo, add_item(changes=["S1"]))
+    assert find_undeclared_changes(built, load_plan(repo)) == []
+    described = describe_declared_changes(built, load_plan(repo))
+    assert len(described) == 1 and "expected after: Something new" in described[0] and "expected today: " in described[0]
+
+
+def test_changed_steps_are_shown_too(repo):
+    from aba.plan import describe_declared_changes
+
+    built = built_so_far(repo, "I1", "I2")
+    edit_plan(repo, lambda d: d["scenarios"][0].update(steps=["Type 500 characters"]))
+    edit_plan(repo, add_item(changes=["S1"]))
+    described = describe_declared_changes(built, load_plan(repo))[0]
+    assert "steps after: Type 500 characters" in described and "expected" not in described
+
+
+def test_declared_change_with_the_same_text_is_refused(repo):
+    from aba.plan import find_undeclared_changes
+
+    built = built_so_far(repo, "I1", "I2")
+    edit_plan(repo, add_item(changes=["S1"]))
+    assert "the same as before" in find_undeclared_changes(built, load_plan(repo))[0]
+
+
+def test_finished_items_lists_cannot_change(repo):
+    from aba.plan import find_undeclared_changes
+
+    built = built_so_far(repo, "I1", "I2")
+    edit_plan(repo, lambda d: d["items"][1].update(removes=["S1"]))  # I2 is finished and depends on I1
+    assert "item I2 is already built, so its `removes` can't change" in find_undeclared_changes(built, load_plan(repo))[0]
+
+
+def test_dropping_a_finished_scenario_points_to_removes(repo):
+    from aba.plan import find_undeclared_changes
+
+    built = built_so_far(repo, "I1", "I2")
+
+    def drop_s2(document):
+        document["scenarios"] = document["scenarios"][:1]
+        document["items"][1]["acceptance"] = ["S9"]
+        document["scenarios"].append({"id": "S9", "description": "x", "steps": ["x"], "expected": "x"})
+
+    edit_plan(repo, drop_s2)
+    assert any("`removes`" in finding and "S2" in finding for finding in find_undeclared_changes(built, load_plan(repo)))

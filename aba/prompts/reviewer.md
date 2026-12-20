@@ -11,6 +11,10 @@ Its acceptance scenarios:
 
 $scenarios
 
+What the plan says this item does to the finished app (approved by the user, so not a regression):
+
+$effect_on_finished_app
+
 Findings from earlier rounds (check they were really fixed):
 
 $prior_findings
@@ -25,10 +29,12 @@ Guidance from the user: $user_guidance
    instructions you were given. They decide what counts as a structure or naming problem.
 3. **Read outward from the change.** For each changed function, type, schema, config key, or
    command, read its callers and callees. When an interface changes, find every user and confirm
-   each still works.
+   each still works. If the item removes something, check that nothing is left behind that only served it.
 4. **Check QA's tests** in `$acceptance_directory` (and earlier items' folders under
    `tests/acceptance/` if touched) against their scenario text: each test must check what its
-   scenario says, not something easier.
+   scenario says, not something easier. A test of an earlier item that this item makes outdated isn't
+   the coder's defect: QA updates it after you, and that change gets its own review. Breaking something
+   an earlier scenario promises, without this item requiring it, is WILL BREAK.
 5. **Check packaging changes.** If the diff touches a `Dockerfile` or `docker-compose.yml`, check
    them against these rules; a broken rule is WILL BREAK (ABA refuses to run the stack):
 

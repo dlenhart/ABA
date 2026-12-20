@@ -1,6 +1,6 @@
 ---
 name: plan
-description: Plans a new app for ABA to build, with the user - product spec, architecture, work items, acceptance scenarios - and writes ABA's plan files, checked by `aba check`. Use when the user wants ABA to build an app, or types /aba:plan. Not for planning changes to an existing codebase.
+description: Plans a new app for ABA to build, with the user - product spec, architecture, work items, acceptance scenarios - and writes ABA's plan files, checked by `aba check`. Use when the user wants ABA to build an app, or types /aba:plan. To add to, change, or remove something from an app ABA already built, use /aba:feature. Not for other existing codebases.
 argument-hint: "[app idea]"
 allowed-tools: Bash(aba doctor:*) Bash(aba check:*) Bash(aba approve:*) Bash(aba run:*) Bash(aba status:*) Bash(aba unblock:*) Bash(git status:*) Bash(git rev-parse:*) Bash(git ls-files:*) Bash(git config user.name) Bash(git log:*)
 ---
@@ -41,7 +41,8 @@ The user's idea, if they gave one: $ARGUMENTS
    `git ls-files` and `git ls-files --others --exclude-standard` (committed and new files). Continue
    only if the current folder is the top of a git repo and every file listed is a planning file
    (the paths under "Rules for every step"), or there are none. Otherwise say so and suggest
-   `mkdir <app> && cd <app> && git init`, then stop.
+   `mkdir <app> && cd <app> && git init`, then stop. If `aba/state.json` exists, ABA already built an
+   app here: suggest `/aba:feature` (or `/aba:resume` if it isn't finished) instead.
 
 ## Step 1: The product
 
@@ -175,25 +176,7 @@ user wants one, say so and stop.
 Run `aba check .` and fix every finding it reports, then run it again, until it says the plan
 passes every check. Then change the ADRs' status from Proposed to Accepted.
 
-## Step 6: Hand over
+## Step 6: Hand over, approve, and build
 
 Summarize for the user: the stack, the items in order with their scenarios, and the riskiest
-assumption in the plan. Then end with exactly this choice, and nothing else to run:
-
-> **Type `approve` to approve this plan and start the build here** (or `approve sonnet` to build
-> with a specific model). Or, in a terminal:
-> `aba approve . --commit`, then `aba run .` (best for a long build you want to leave running
-> after closing this session).
-
-Wait for their answer. If they ask for changes, make them, run `aba check .` again, and offer the
-same choice. If their reply doesn't start with the word `approve`, don't treat it as approval.
-
-## Step 7: Approve and build (only after the user types `approve`)
-
-1. Run `aba doctor`. If it reports a problem, show the fixes it gives and wait; when the user says
-   they're done, run it again. Approve nothing until it passes.
-2. Run `git config user.name` (fall back to the user's login name if it's empty), then
-   `aba approve . --yes --commit --by "<name>"`. ABA stamps the approval and commits the planning
-   files in one commit. If it refuses because other files are uncommitted, show which, and ask the
-   user whether to remove them or add them to `.gitignore`; then run it again.
-3. Follow [build.md](build.md) from its step 2, with the model the user named after `approve`, if any.
+assumption in the plan. Then follow [build.md](build.md) from "Hand over for approval".

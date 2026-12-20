@@ -47,14 +47,27 @@ def test_skill_links_resolve():
             assert (ROOT / plugin_path).exists(), f"{skill_file} names missing {plugin_path}"
 
 
-def test_both_skills_share_one_build_procedure():
+def test_skills_share_one_build_procedure():
     resume = (ROOT / "skills" / "resume" / "SKILL.md").read_text()
     plan = (PLAN_SKILL / "SKILL.md").read_text()
     assert "${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md" in resume
     assert "[build.md](build.md)" in plan
     build = (PLAN_SKILL / "build.md").read_text()
-    for marker in ("run_in_background", "| Exit | Meaning |"):  # the run steps and exit table live only in build.md
-        assert marker in build and marker not in plan and marker not in resume
+    feature = (ROOT / "skills" / "feature" / "SKILL.md").read_text()
+    assert "${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md" in feature
+    # The approval, the run steps, and the exit table live only in build.md.
+    for marker in ("run_in_background", "| Exit | Meaning |", "aba approve . --yes --commit --by \"<name>\""):
+        assert marker in build and marker not in plan and marker not in feature
+    assert "run_in_background" not in resume and "| Exit | Meaning |" not in resume
+
+
+def test_feature_skill_example_matches_the_plan_contract(tmp_path):
+    from aba.plan import Item
+
+    skill = (ROOT / "skills" / "feature" / "SKILL.md").read_text()
+    example = skill.partition("```yaml\n")[2].partition("```")[0]
+    fields = set(re.findall(r"^\s+(?:- )?(\w+):", example, re.MULTILINE))
+    assert fields == set(Item.model_fields)
 
 
 def test_playwright_template_honors_the_contract():
@@ -145,5 +158,5 @@ def test_wheel_carries_the_prompts_and_the_workbench(tmp_path):
     [wheel] = tmp_path.glob("aba-*.whl")
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
-    expected = {f"aba/prompts/{role}.md" for role in ("coder", "reviewer", "qa")} | {"aba/workbench/base.Dockerfile"}
+    expected = {f"aba/prompts/{role}.md" for role in ("coder", "reviewer", "qa", "test_reviewer")} | {"aba/workbench/base.Dockerfile"}
     assert expected <= names
