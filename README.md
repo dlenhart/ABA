@@ -186,6 +186,7 @@ Inside Claude Code:
 | `/aba:plan` | Plan and build a new app |
 | `/aba:feature` | Add, change, or remove something in an app ABA built |
 | `/aba:resume` | See where a build stands, and continue it |
+| `/aba:help` | List every command |
 
 In a terminal, from your app's folder:
 
@@ -195,6 +196,7 @@ In a terminal, from your app's folder:
 | `aba status .` | See where the build stands |
 | `aba run .` | Build, or continue a build, without Claude Code open |
 | `aba start .` | Run your finished app |
+| `aba help` | List every command |
 
 The [reference](docs/reference.md) has the rest, including how to write a plan by hand.
 
@@ -205,4 +207,4 @@ The [reference](docs/reference.md) has the rest, including how to write a plan b
 - [How it was built](docs/superpowers/): every plan and handoff note, written with Claude Code
 - [Working on ABA](docs/reference.md#working-on-aba-itself): set up a copy, run the tests, find your way around
 
-**Status:** v0.1, the first public release. Mac only. [MIT license](LICENSE).
+**Status:** v0.2. Mac only. [MIT license](LICENSE).

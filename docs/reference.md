@@ -66,6 +66,7 @@ and `aba/decisions.md` lists what the agents decided that the plan didn't.
 ## Commands
 
 ```
+aba help                         # list every command, here and in Claude Code
 aba doctor [--build-image]       # check this Mac is ready to build; optionally build the workbench image
 aba status <repo>                # where the build stands and what to do next (read-only; exit 0 done, 2 blocked)
 aba --version
@@ -443,7 +444,7 @@ One module per agent harness stage (see the Vocabulary section of the design):
 The plugin sits beside the package: `.claude-plugin/` holds `plugin.json` and a `marketplace.json`
 that lists this repo itself. `skills/plan/` is `/aba:plan` (`SKILL.md`; `architecture.md`, the
 architecture method adapted from the `plan-architecture` skill; `databases.md`, how the database is chosen and described; `build.md`, how a build is started
-and watched; and `templates/`), `skills/feature/` is `/aba:feature`, and `skills/resume/` is `/aba:resume`; both use the same `build.md`, and `/aba:feature` the same `databases.md`.
+and watched; and `templates/`), `skills/feature/` is `/aba:feature`, `skills/resume/` is `/aba:resume`, and `skills/help/` is `/aba:help`, which shows `aba help`; feature and resume use the same `build.md`, and `/aba:feature` the same `databases.md`.
 
 Tests mirror the modules (`tests/test_<module>.py`; the plugin's in `tests/test_plugin.py`), with shared fakes in `tests/fakes.py` and repo
 helpers in `tests/helpers.py`. `aba/prompts/` holds the role prompts and `aba/workbench/` the workbench

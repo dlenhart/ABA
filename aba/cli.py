@@ -128,10 +128,40 @@ class MacNotifier:
             print(f"aba: could not show a notification: {error}", file=sys.stderr)
 
 
+# --- help ---
+
+HELP_TEXT = """\
+ABA builds an app from a plan you approve.
+
+In Claude Code, opened in your app's folder:
+
+  /aba:plan <idea>         Plan and build a new app
+  /aba:feature <change>    Add, change, or remove something in an app ABA built
+  /aba:resume              See where a build stands, and continue it
+  /aba:help                Show this list
+
+In a terminal, in your app's folder (the dot means "this folder"):
+
+  aba start .              Run your finished app
+  aba status .             See where the build stands
+  aba run .                Build, or continue a build, without Claude Code open
+  aba check .              Check the plan for problems
+  aba approve .            Show what the plan would build, and approve it
+  aba unblock . <item>     Let a stuck piece try again, after you've fixed the cause
+  aba doctor               Check that this Mac is ready to build
+  aba help                 Show this list
+
+Add --help to a terminal command for its options, such as: aba check --help
+"""
+
+
 # --- commands ---
 
 def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    if arguments.command == "help":
+        print(HELP_TEXT, end="")
+        return EXIT_DONE
     if arguments.command == "doctor":
         return _doctor(arguments.build_image)
     repo = Path(arguments.repo).expanduser().resolve()
@@ -163,6 +193,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aba", description="Build an approved app plan with Claude Code agents.")
     parser.add_argument("--version", action="version", version=f"aba {aba_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("help", help="list every command, here and in Claude Code")
     doctor = commands.add_parser("doctor", help="check this Mac is ready to build (Docker, Compose, Claude Code)")
     doctor.add_argument("--build-image", action="store_true",
                         help="also build the workbench image now (several minutes, about 4 GB)")

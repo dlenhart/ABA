@@ -3,6 +3,7 @@
 import io
 import json
 import pytest
+import re
 from pathlib import Path
 
 import aba.cli as cli
@@ -606,3 +607,15 @@ def test_status_of_an_unreadable_state_is_one_line(tmp_path, capsys):
     (repo / "aba/state.json").write_text("{not json")
     assert cli.main(["status", str(repo)]) == 1
     assert capsys.readouterr().err.startswith("aba: aba/state.json can't be read")
+
+
+# --- help ---
+
+
+def test_help_lists_every_command_and_skill(capsys):
+    assert cli.main(["help"]) == 0
+    text = capsys.readouterr().out
+    subcommands = next(action.choices for action in cli._parser()._actions if action.dest == "command")
+    skills = [path.parent.name for path in (Path(__file__).parents[1] / "skills").glob("*/SKILL.md")]
+    assert set(re.findall(r"^  aba (\w+)", text, re.MULTILINE)) == set(subcommands)
+    assert set(re.findall(r"^  /aba:(\w+)", text, re.MULTILINE)) == set(skills)

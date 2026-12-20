@@ -53,6 +53,8 @@ Ask the user before running anything that spends Claude usage, and use Sonnet fo
 - `skills/plan/databases.md` is how the user's database is chosen and described, shared by `/aba:plan` and
   `/aba:feature`. Each recipe in it is started by `tests/test_runtime_docker.py`: a new recipe needs a client and
   queries there, and a place in the list in `tests/test_plugin.py`.
+- The list of commands people see is `HELP_TEXT` in `aba/cli.py`, shown by `aba help` and `/aba:help`. A test checks
+  that it names every command and skill.
 - Skill text refers to plugin files as `${CLAUDE_PLUGIN_ROOT}/...` or by relative link: plugin
   files are copied to Claude's plugin cache on install, so never use a path into this checkout.
 - `plugin.json`'s version matches `pyproject.toml`'s (a test checks): the skills and the `aba`
