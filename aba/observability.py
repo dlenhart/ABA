@@ -304,8 +304,9 @@ def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", de
              "- Safer: `aba start .` checks `docker-compose.yml` first, then runs `docker compose up --build`.",
              "- Plain: `docker compose up --build`, if you'd rather skip the check."]
     if plan.app_kind == "cli":
-        service = plan.package.service if plan.package else "<service>"
-        lines.append(f"- It's a command-line app: `docker compose run --rm {service} <arguments>`.")
+        service = plan.package.service if plan.package else final.cli_service
+        lines.append(f"- It's a command-line app: `docker compose run --rm {service or '<service>'} <arguments>`"
+                     + ("." if service else ", with the service's name from `docker-compose.yml`."))
     elif final.app_url:
         lines.append(f"- Then open {final.app_url}.")
     else:

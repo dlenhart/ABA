@@ -512,7 +512,8 @@ QUIESCE_TIMEOUT_SECONDS = 10
 _CONTAINER_GONE = ("No such container", "is not running")
 
 # Kills every process except PID 1 (the init), the container's main process, and this shell.
-# Processes are found through /proc so it works in any image, with or without `ps`.
+# Processes are found through /proc so it works in any image, with or without `ps`. A killed process
+# can stay listed as a zombie (Z) until its parent collects it; anything else alive is a survivor.
 _QUIESCE_SCRIPT = """
 main="$1"
 for entry in /proc/[0-9]*; do
@@ -522,7 +523,9 @@ done
 sleep 0.2
 for entry in /proc/[0-9]*; do
   pid="${entry#/proc/}"
-  [ "$pid" = 1 ] || [ "$pid" = "$main" ] || [ "$pid" = "$$" ] || [ ! -r "$entry/cmdline" ] || [ -z "$(tr -d '\\0' < "$entry/cmdline" 2>/dev/null)" ] || { echo "survivor $pid"; exit 1; }
+  [ "$pid" = 1 ] || [ "$pid" = "$main" ] || [ "$pid" = "$$" ] && continue
+  state="$(sed 's/.*) //' "$entry/stat" 2>/dev/null | cut -c1)"
+  case "$state" in ""|Z|X) ;; *) echo "survivor $pid"; exit 1;; esac
 done
 """
 

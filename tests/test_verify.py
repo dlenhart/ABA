@@ -705,7 +705,7 @@ _UNIT = passing(junit(("unit", "passed")))
 _BOTH = passing(junit(("[S1] adds", "passed"), ("[S2] persists", "passed")))
 
 
-def final_script(checkout=_OK, unit=_UNIT, acceptance=_BOTH, smoke=(_OK,), packaged=(_BOTH,), semgrep='{"results": []}'):
+def final_script(checkout=_OK, unit=_UNIT, acceptance=_BOTH, smoke=(_OK,), packaged=((_OK, None), _BOTH), semgrep='{"results": []}'):
     return [(_OK, None), (checkout, None), unit, acceptance, *[(result, None) for result in smoke],
             *packaged, (_OK, None), (_OK, "[]"), (_OK, semgrep), (_OK, None)]
 
@@ -822,7 +822,7 @@ def test_packaged_run_sets_app_url(tmp_path):
 
     workbench, docker, plan, stack = final_harness(tmp_path, final_script())
     result = run_final_check(workbench, plan, stack)
-    packaged_environment = workbench.environments[5]
+    packaged_environment = workbench.environments[6]
     assert packaged_environment["ABA_APP_URL"] == "http://172.20.0.3:3000"
     assert result.app_url == "http://localhost:8080"
     assert ["network", "connect", "aba-final_default", workbench.name] in docker.calls
@@ -861,7 +861,7 @@ def test_packaged_run_tears_down_when_a_step_raises(tmp_path):
 def test_leftover_final_stack_removed_first(tmp_path):
     from aba.verify import run_packaged_check
 
-    workbench, docker, plan, stack = final_harness(tmp_path, [(_BOTH)])
+    workbench, docker, plan, stack = final_harness(tmp_path, [(_OK, None), _BOTH])
     run_packaged_check(workbench, plan, stack)
     compose_calls = [call for call in docker.calls if call[0] == "compose" and call[1] != "version"]
     assert compose_calls[0][-3:] == ["down", "-v", "--remove-orphans"]
@@ -883,6 +883,27 @@ def test_missing_compose_file_is_a_finding(tmp_path):
     workbench, docker, plan, stack = final_harness(tmp_path, [], compose_file=False)
     gate, _ = run_packaged_check(workbench, plan, stack)
     assert "there is no docker-compose.yml" in gate.details
+
+
+def test_packaged_app_that_never_listens_is_a_finding(tmp_path):
+    from aba.verify import run_packaged_check
+
+    workbench, docker, plan, stack = final_harness(tmp_path, [(_CommandResult(1, "", False), None)])
+    gate, _ = run_packaged_check(workbench, plan, stack)
+    assert not gate.passed and "port 3000" in gate.details and "0.0.0.0" in gate.details
+    assert "/dev/tcp/172.20.0.3/3000" in workbench.commands[0]
+
+
+def test_cli_service_is_named_only_when_there_is_one(tmp_path):
+    from aba.verify import GateResult, _cli_service
+
+    passed = GateResult(True, "", "")
+    _, _, plan, stack = final_harness(tmp_path, [], app_kind="cli",
+                                      resolved_change=lambda r: r.update(services={"tip": {}}))
+    assert _cli_service(plan, stack, passed) == "tip"
+    _, _, plan, stack = final_harness(tmp_path / "two", [], app_kind="cli",
+                                      resolved_change=lambda r: r.update(services={"tip": {}, "db": {}}))
+    assert _cli_service(plan, stack, passed) is None
 
 
 def test_cli_packaged_run_builds_only(tmp_path):

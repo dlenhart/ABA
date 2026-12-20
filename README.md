@@ -333,7 +333,8 @@ When every planned item is done, ABA checks the whole app itself, with no agent:
    acceptance scenario.
 2. A smoke test: `start` keeps running for 15 s and stops with `stop` (CLI apps: both exit 0).
 3. The packaged run: ABA validates `docker-compose.yml`. Web and API apps: `docker compose up` as
-   its own project with host ports removed, then the acceptance suite again with
+   its own project with host ports removed, a wait of up to 60 s for the app to accept connections,
+   then the acceptance suite again with
    `ABA_APP_URL` set to the app container's IP address and `package.port` (not the service's name:
    Chromium forces HTTPS for names like `web`). CLI apps: `docker compose build` only.
 4. An output scan: gitleaks (any finding fails) and Semgrep's default rules (ERROR fails; warnings go

@@ -889,6 +889,7 @@ SMOKE_SETTLE_SECONDS = 15
 SMOKE_STOP_SECONDS = 30
 CLI_SMOKE_TIMEOUT_SECONDS = 60
 COMPOSE_UP_TIMEOUT_SECONDS = 600
+APP_LISTENING_TIMEOUT_SECONDS = 60
 COMPOSE_BUILD_TIMEOUT_SECONDS = 1800
 
 
@@ -900,6 +901,7 @@ class FinalCheckResult:
     packaged_scenarios: dict[str, str]
     app_url: str | None  # where `aba start` serves the app on the host, if it publishes a port
     notes: tuple[str, ...]
+    cli_service: str | None = None  # the compose service to `docker compose run`, for a CLI app
 
 
 FinalCheck = Callable[[Workbench, Plan], FinalCheckResult]
@@ -928,6 +930,7 @@ def run_final_check(workbench: Workbench, plan: Plan, stack: ComposeStack) -> Fi
         packaged_scenarios=dict(packaged.scenario_outcomes),
         app_url=app_url,
         notes=scan.notes,
+        cli_service=_cli_service(plan, stack, packaged),
     )
 
 
@@ -1015,6 +1018,11 @@ def run_packaged_check(workbench: Workbench, plan: Plan, stack: ComposeStack) ->
             address = stack.connect(workbench.name, plan.package.service)
         except WorkbenchUnavailable as error:
             return GateResult(False, "packaged run: the app's container isn't running", str(error)), app_url
+        if not _is_listening(workbench, address, plan.package.port):
+            return GateResult(False, "packaged run: the app isn't listening",
+                              f"nothing accepted connections on port {plan.package.port} of the "
+                              f"`{plan.package.service}` service within {APP_LISTENING_TIMEOUT_SECONDS}s; the app must "
+                              "listen on 0.0.0.0, not only on localhost"), app_url
         url = f"http://{address}:{plan.package.port}"
         gate = run_acceptance_gate(
             workbench, plan, tuple(scenario.id for scenario in plan.scenarios), directory=FINAL_CHECKOUT,
@@ -1023,6 +1031,27 @@ def run_packaged_check(workbench: Workbench, plan: Plan, stack: ComposeStack) ->
         return gate, app_url
     finally:
         stack.down()
+
+
+def _is_listening(workbench: Workbench, address: str, port: int) -> bool:
+    """Wait for the app to accept connections: without a compose `healthcheck`, `up --wait` returns
+    as soon as the container runs."""
+    attempt = f"timeout 1 bash -c ': < /dev/tcp/{address}/{port}' 2>/dev/null"
+    script = (f"end=$(($(date +%s) + {APP_LISTENING_TIMEOUT_SECONDS})); until {attempt}; do "
+              "[ $(date +%s) -lt $end ] || exit 1; sleep 0.5; done")
+    execution = workbench.execute(script, {}, APP_LISTENING_TIMEOUT_SECONDS + 30)
+    return execution.exit_code == 0 and not execution.timed_out
+
+
+def _cli_service(plan: Plan, stack: ComposeStack, packaged: GateResult) -> str | None:
+    """The compose service that runs a CLI app, when the file leaves no doubt which it is."""
+    if plan.app_kind != "cli" or not packaged.passed:
+        return None
+    try:
+        services = list(stack.resolved_config().get("services") or {})
+    except ComposeInvalid:
+        return None  # only the report's wording depends on it; the file was already checked
+    return services[0] if len(services) == 1 else None
 
 
 def _validate_compose(plan: Plan, stack: ComposeStack) -> tuple[list[str], dict]:

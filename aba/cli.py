@@ -57,7 +57,7 @@ from aba.runtime import (
     require_compose_version,
 )
 from aba.verify import (
-    UntrustedRepository, acceptance_runner_files, check_compose_config, check_plan_files, describe_approval,
+    IntegrityViolation, UntrustedRepository, acceptance_runner_files, check_compose_config, check_plan_files, describe_approval,
 )
 
 
@@ -140,9 +140,12 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
     except KNOWN_REFUSALS as refusal:
         print(f"aba: {refusal}", file=sys.stderr)
         return EXIT_ERROR
-    except GitCommandFailed as error:
+    except (GitCommandFailed, IntegrityViolation) as error:
         print(f"aba: {_printable(str(error))}", file=sys.stderr)
         return EXIT_ERROR
+    except DockerUnavailable as error:
+        print(f"aba: Docker isn't reachable ({error}). Start Docker Desktop, then try again.", file=sys.stderr)
+        return EXIT_DOCKER_UNAVAILABLE
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -177,6 +180,10 @@ def _parser() -> argparse.ArgumentParser:
 def _run(repo: Path, notifier: Notifier) -> int:
     try:
         outcome = run_plan(repo)
+    except WorkbenchBuildFailed:
+        # Unlike the other refusals, this can come an hour in, when the user has walked away.
+        notifier.notify(NOTIFICATION_TITLE, "Stopped: the workbench image couldn't be built. See the terminal.")
+        raise
     except KNOWN_REFUSALS:
         raise
     except DockerUnavailable as error:
@@ -188,6 +195,13 @@ def _run(repo: Path, notifier: Notifier) -> int:
         message = _printable(f"Stopped: {error}. Finished steps are committed. Fix the cause, then run `aba run {repo}` again.")
         print(f"aba: {message}", file=sys.stderr)
         notifier.notify(NOTIFICATION_TITLE, "Stopped: a git command failed. See the terminal.")
+        return EXIT_ERROR
+    except IntegrityViolation as violation:
+        # Not a bug: something changed files only the user or ABA may change, so ABA won't go on.
+        message = _printable(f"Stopped to be safe: {violation}. Finished steps are committed. See what changed with "
+                             f"`git -C {repo} status --ignored`, then run `aba run {repo}` again.")
+        print(f"aba: {message}", file=sys.stderr)
+        notifier.notify(NOTIFICATION_TITLE, "Stopped: protected files changed unexpectedly. See the terminal.")
         return EXIT_ERROR
     except KeyboardInterrupt:
         raise  # the user is at the terminal

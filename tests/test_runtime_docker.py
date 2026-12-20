@@ -118,6 +118,17 @@ def test_quiesce_stops_background_writer(alpine_workbench):
     assert workbench.execute("echo still alive", {}, 30).exit_code == 0
 
 
+def test_quiesce_is_quick_with_zombies_and_spares_the_workbench(alpine_workbench):
+    """A killed process whose parent never collects it stays a zombie; it must not look alive."""
+    workbench, _ = alpine_workbench
+    workbench.execute("nohup sh -c '(exit 0) & exec sleep 300' >/dev/null 2>&1 &", {}, 30)
+    time.sleep(0.5)
+    started = time.monotonic()
+    workbench.quiesce()
+    assert time.monotonic() - started < 5
+    assert "sleep 300" not in workbench.execute("cat /proc/[0-9]*/cmdline | tr '\\0' ' '", {}, 30).output_tail
+
+
 def test_timeout_leaves_nothing_running(alpine_workbench):
     workbench, repo = alpine_workbench
     result = workbench.execute("while true; do date >> /workspace/tock; sleep 0.2; done", {}, 2)

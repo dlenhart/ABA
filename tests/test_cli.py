@@ -10,7 +10,8 @@ from aba.llm import ClaudeUnavailable
 from aba.orchestrator import DirtyWorkingTree, RunOutcome
 from aba.plan import PlanNotApproved, load_plan, require_approved_plan
 from aba.repository import GitCommandFailed
-from aba.runtime import DockerResult, DockerUnavailable
+from aba.runtime import DockerResult, DockerUnavailable, WorkbenchBuildFailed
+from aba.verify import IntegrityViolation
 from tests.helpers import approve_plan, copy_valid_plan_repo, make_checkable_repo, run_git
 
 
@@ -79,6 +80,37 @@ def test_git_failure_prints_gits_message_and_how_to_resume(repo, monkeypatch, ca
     error = capsys.readouterr().err
     assert "failed to remove .claude/: Permission denied" in error and f"run `aba run {repo}` again" in error
     assert notifier.messages == [("ABA", "Stopped: a git command failed. See the terminal.")]
+
+
+def test_protected_files_changed_is_a_message_not_a_traceback(repo, monkeypatch, capsys):
+    def stop(path):
+        raise IntegrityViolation(["aba"])
+
+    monkeypatch.setattr(cli, "run_plan", stop)
+    notifier = RecordingNotifier()
+    assert cli.main(["run", str(repo)], notifier) == 1
+    assert "Stopped to be safe: protected paths changed unexpectedly: aba" in capsys.readouterr().err
+    assert notifier.messages == [("ABA", "Stopped: protected files changed unexpectedly. See the terminal.")]
+
+
+def test_failed_image_build_notifies(repo, monkeypatch, capsys):
+    def fail(path):
+        raise WorkbenchBuildFailed("building the workbench image failed")
+
+    monkeypatch.setattr(cli, "run_plan", fail)
+    notifier = RecordingNotifier()
+    assert cli.main(["run", str(repo)], notifier) == 1
+    assert "building the workbench image failed" in capsys.readouterr().err
+    assert notifier.messages == [("ABA", "Stopped: the workbench image couldn't be built. See the terminal.")]
+
+
+def test_start_with_docker_stopped_is_one_line(repo, monkeypatch, capsys):
+    def unreachable(path):
+        raise DockerUnavailable("Cannot connect to the Docker daemon")
+
+    monkeypatch.setattr(cli, "_start", unreachable)
+    assert cli.main(["start", str(repo)]) == 4
+    assert "Start Docker Desktop" in capsys.readouterr().err
 
 
 def test_git_failure_in_other_commands_is_one_line(repo, monkeypatch, capsys):
