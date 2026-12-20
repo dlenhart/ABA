@@ -220,7 +220,7 @@ def test_postgres_run_arguments():
     docker, _ = started_services(Service(name="postgres", version="16"))
     assert docker.commands("run") == [[
         "run", "-d", "--name", "aba-recipes-postgres", "--network", "aba-recipes-net",
-        "--security-opt", "no-new-privileges",
+        "--label", "aba.workbench=aba-recipes-workbench", "--security-opt", "no-new-privileges",
         "-v", "aba-recipes-postgres-data:/var/lib/postgresql/data",
         "-e", "POSTGRES_USER=aba", "-e", "POSTGRES_PASSWORD=pw", "-e", "POSTGRES_DB=app", "postgres:16"]]
     assert not any("-p" in call for call in docker.calls)
@@ -234,7 +234,7 @@ def test_postgres_18_uses_new_data_directory():
 def test_redis_run_arguments():
     docker, _ = started_services(Service(name="redis", version="7"))
     assert docker.commands("run")[0] == ["run", "-d", "--name", "aba-recipes-redis", "--network", "aba-recipes-net",
-                                         "--security-opt", "no-new-privileges",
+                                         "--label", "aba.workbench=aba-recipes-workbench", "--security-opt", "no-new-privileges",
                                          "-v", "aba-recipes-redis-data:/data", "redis:7"]
 
 
@@ -251,9 +251,9 @@ def test_leftover_container_is_replaced():
 
 
 def test_health_timeout_raises(monkeypatch):
-    import aba.runtime as runtime
+    from aba.runtime import PostgresStrategy
 
-    monkeypatch.setattr(runtime, "SERVICE_STARTUP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(PostgresStrategy, "startup_timeout_seconds", 0.05)
     docker = FakeDocker(responses={"exec aba-recipes-postgres": [FAILED] * 1_000_000})
     with pytest.raises(ServiceFailedToStart):
         started_services(Service(name="postgres", version="16"), docker=docker)
@@ -314,6 +314,125 @@ def test_postgres_app_role_failure_and_bad_password_are_refused():
 def test_credentials_never_inside_repo(tmp_path):
     with pytest.raises(ValueError):
         load_or_create_credentials(tmp_path / "repo" / "services.env", tmp_path / "repo")
+
+
+# --- described services ---
+
+from aba.plan import DescribedService  # noqa: E402
+from aba.runtime import generate_credentials, try_services  # noqa: E402
+
+MYSQL = DescribedService(
+    name="mysql", image="mysql:8.4", port=3306, data="/var/lib/mysql", command=("--verbose",),
+    environment={"MYSQL_PASSWORD": "{password}", "MYSQL_ROOT_PASSWORD": "{admin_password}"},
+    health=("mysqladmin", "ping", "-p{password}"), connection={"DATABASE_URL": "mysql://app:{password}@{host}:{port}/app"},
+)
+MYSQL_CREDENTIALS = {**CREDENTIALS, "mysql.password": "Aa1secret", "mysql.admin_password": "Aa1admin"}
+
+
+def mysql_manager(docker):
+    return ServiceManager(docker, "aba-recipes-workbench", MYSQL_CREDENTIALS, sleep=lambda seconds: None)
+
+
+def test_described_service_runs_as_the_plan_says():
+    docker = FakeDocker()
+    environment = mysql_manager(docker).start((MYSQL,))
+    assert environment == {"DATABASE_URL": "mysql://app:Aa1secret@aba-mysql:3306/app"}
+    run = docker.commands("run -d")[0]
+    assert run == ["run", "-d", "--name", "aba-recipes-mysql", "--network", "aba-recipes-net",
+                   "--label", "aba.workbench=aba-recipes-workbench", "--security-opt", "no-new-privileges",
+                   "--network-alias", "aba-mysql", "--pids-limit", "4096", "--memory", "4g",
+                   "-v", "aba-recipes-mysql-data:/var/lib/mysql",
+                   "-e", "MYSQL_PASSWORD=Aa1secret", "-e", "MYSQL_ROOT_PASSWORD=Aa1admin", "mysql:8.4", "--verbose"]
+    assert docker.commands("exec aba-recipes-mysql mysqladmin ping -pAa1secret")
+    [port_check] = docker.commands("run --rm")
+    assert port_check[-2:] == ["aba-mysql", "3306"]
+
+
+def test_described_service_waits_for_its_port_even_when_healthy():
+    docker = FakeDocker(responses={"run --rm": [FAILED, FAILED]})
+    mysql_manager(docker).start((MYSQL,))
+    assert len(docker.commands("run --rm")) == 3
+
+
+def test_service_without_health_or_data_only_checks_the_port():
+    docker = FakeDocker()
+    mysql_manager(docker).start((MYSQL.model_copy(update={"health": (), "data": None}),))
+    assert not docker.commands("exec") and "-v" not in docker.commands("run -d")[0]
+
+
+def test_service_that_stops_fails_at_once_with_its_output_and_no_password():
+    docker = FakeDocker(responses={
+        "exec": [FAILED], "inspect -f": [DockerResult(0, "false\n", "", False)],
+        "logs": [DockerResult(0, "", "bad option, password was Aa1secret", False)]})
+    with pytest.raises(ServiceFailedToStart) as failure:
+        mysql_manager(docker).start((MYSQL,))
+    message = str(failure.value)
+    assert "stopped by itself" in message and "bad option" in message and "aba-recipes-mysql-data" in message
+    assert "Aa1secret" not in message
+
+
+def test_image_that_cannot_be_downloaded_is_reported():
+    docker = FakeDocker(responses={"image inspect": [FAILED], "pull": [DockerResult(1, "", "manifest unknown", False)]})
+    with pytest.raises(ServiceFailedToStart, match="manifest unknown"):
+        mysql_manager(docker).start((MYSQL,))
+    assert not docker.commands("run")
+
+
+def test_services_of_an_earlier_plan_are_stopped_by_label():
+    docker = FakeDocker(responses={"ps -aq": [DockerResult(0, "abc\ndef\n", "", False)]})
+    mysql_manager(docker).start(())
+    assert docker.calls == [["ps", "-aq", "--filter", "label=aba.workbench=aba-recipes-workbench"],
+                            ["stop", "-t", "10", "abc", "def"], ["rm", "-f", "-v", "abc", "def"]]
+
+
+@pytest.mark.parametrize("is_volume_new", [True, False])
+def test_failed_first_start_leaves_no_half_made_data(is_volume_new):
+    responses = {"exec": [FAILED], "inspect -f": [DockerResult(0, "false\n", "", False)]}
+    if is_volume_new:
+        responses["volume inspect"] = [FAILED]
+    docker = FakeDocker(responses=responses)
+    with pytest.raises(ServiceFailedToStart, match="docker volume rm aba-recipes-mysql-data"):
+        mysql_manager(docker).start((MYSQL,))
+    assert bool(docker.commands("volume rm")) is is_volume_new  # an earlier run's data is never deleted
+
+
+def test_service_that_stopped_is_started_again():
+    docker = FakeDocker()
+    manager = mysql_manager(docker)
+    manager.start((MYSQL,))
+    manager.ensure_running()
+    assert len(docker.commands("run -d")) == 1
+    docker.responses["inspect -f"] = [DockerResult(0, "false\n", "", False)]
+    manager.ensure_running()
+    assert len(docker.commands("run -d")) == 2 and not docker.commands("volume rm")
+    docker.responses.update({"inspect -f": [FAILED], "run -d": [FAILED]})
+    with pytest.raises(WorkbenchUnavailable, match="could not be restarted"):
+        manager.ensure_running()
+
+
+def test_credentials_cover_described_services_and_stay_the_same(tmp_path):
+    path = tmp_path / "control" / "services.env"
+    before = load_or_create_credentials(path, tmp_path / "repo")
+    with_mysql = load_or_create_credentials(path, tmp_path / "repo", (MYSQL,))
+    assert with_mysql.items() > before.items()
+    assert with_mysql["mysql.password"] != with_mysql["mysql.admin_password"] and with_mysql["mysql.password"].isalnum()
+    assert load_or_create_credentials(path, tmp_path / "repo") == with_mysql  # kept for redaction
+
+
+@pytest.mark.parametrize("is_working", [True, False])
+def test_trial_uses_its_own_names_and_removes_everything(tmp_path, is_working):
+    repo = make_repo(tmp_path, "app")
+    docker = FakeDocker(responses={} if is_working else {"run -d": [FAILED]})
+    if is_working:
+        try_services(docker, repo, (MYSQL,))
+    else:
+        with pytest.raises(ServiceFailedToStart):
+            try_services(docker, repo, (MYSQL,))
+    trial = workbench_name_for(repo).removesuffix("-workbench") + "-trial"
+    assert docker.commands("run -d")[0][3] == f"{trial}-mysql"
+    run = docker.commands("run -d")[0]
+    assert run[run.index("-v") + 1] == "/var/lib/mysql"  # unnamed, so it goes with the container
+    assert docker.calls[-1] == ["network", "rm", f"{trial}-net"]
 
 
 # --- docker workbench ---
@@ -493,7 +612,7 @@ def test_teardown_runs_when_body_raises(tmp_path):
         with session:
             raise RuntimeError("run failed")
     name = workbench_name_for(tmp_path / "repo")
-    assert ["rm", "-f", name] == docker.calls[-4]
+    assert ["rm", "-f", name] == docker.calls[-3] and docker.calls[-2][0] == "ps"  # then its services, by label
     assert docker.calls[-1] == ["network", "rm", name.removesuffix("-workbench") + "-net"]
 
 

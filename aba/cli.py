@@ -5,6 +5,7 @@ import argparse
 import getpass
 import importlib.metadata
 import platform
+import signal
 import subprocess
 import sys
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from aba.plan import (
     PLAN_PATHS,
     STATE_FILE,
     WORKBENCH_DOCKERFILE,
+    DescribedService,
+    Plan,
     PlanChangedSinceApproval,
     PlanInvalid,
     PlanNotApproved,
@@ -56,10 +59,12 @@ from aba.runtime import (
     ComposeUnavailable,
     DockerClient,
     DockerUnavailable,
+    ServiceFailedToStart,
     WorkbenchBuildFailed,
     WorkbenchDockerfileInvalid,
     build_base_image,
     require_compose_version,
+    try_services,
 )
 from aba.verify import (
     IntegrityViolation, UntrustedRepository, acceptance_runner_files, check_compose_config, check_plan_files, describe_approval,
@@ -83,7 +88,7 @@ _EXIT_CODES = {
 KNOWN_REFUSALS: tuple[type[Exception], ...] = (
     PlanNotApproved, PlanChangedSinceApproval, PlanInvalid, DirtyWorkingTree, UntrustedRepository,
     RunAlreadyActive, WorkbenchDockerfileInvalid, WorkbenchBuildFailed, UnblockRefused, ComposeInvalid,
-    ComposeUnavailable, RunStateUnreadable,
+    ComposeUnavailable, RunStateUnreadable, ServiceFailedToStart,
 )
 
 NOTIFICATION_TITLE = "ABA"
@@ -138,12 +143,13 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
         if arguments.command == "approve":
             return _approve(repo, arguments.yes, arguments.by, arguments.commit, arguments.dry_run)
         if arguments.command == "check":
-            return _check(repo)
+            return _check(repo, arguments.start_services)
         if arguments.command == "status":
             return _status(repo, arguments.repo)
         return _unblock(repo, arguments.item)
     except KNOWN_REFUSALS as refusal:
-        print(f"aba: {refusal}", file=sys.stderr)
+        # Some carry a database's own output, whose lines are worth keeping.
+        print("aba: " + "\n".join(_printable(line) for line in str(refusal).splitlines()), file=sys.stderr)
         return EXIT_ERROR
     except (GitCommandFailed, IntegrityViolation) as error:
         print(f"aba: {_printable(str(error))}", file=sys.stderr)
@@ -168,6 +174,8 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("repo")
     check = commands.add_parser("check", help="check the plan files before approving (read-only)")
     check.add_argument("repo")
+    check.add_argument("--start-services", action="store_true",
+                       help="also start the plan's databases and services in Docker to prove they work, then remove them")
     approve = commands.add_parser("approve", help="show what changed in the plan and record your approval")
     approve.add_argument("repo")
     approve.add_argument("--yes", action="store_true", help="approve without asking")
@@ -188,6 +196,9 @@ def _run(repo: Path, notifier: Notifier) -> int:
     except WorkbenchBuildFailed:
         # Unlike the other refusals, this can come an hour in, when the user has walked away.
         notifier.notify(NOTIFICATION_TITLE, "Stopped: the workbench image couldn't be built. See the terminal.")
+        raise
+    except ServiceFailedToStart:
+        notifier.notify(NOTIFICATION_TITLE, "Stopped: a database or other service didn't start. See the terminal.")
         raise
     except KNOWN_REFUSALS:
         raise
@@ -369,7 +380,7 @@ def _status(repo: Path, shown_repo: str) -> int:
     return _STATUS_EXIT_CODES.get(status, EXIT_ERROR)
 
 
-def _check(repo: Path) -> int:
+def _check(repo: Path, is_service_trial_requested: bool = False) -> int:
     """Read-only, so no lock: it may run while a build is going, and it never changes the repo."""
     findings = check_plan_files(repo)
     if not findings and _readable_run_state(repo) is not None:
@@ -381,11 +392,35 @@ def _check(repo: Path) -> int:
         for finding in findings:
             print(f"  - {finding}", file=sys.stderr)
         return EXIT_ERROR
+    if is_service_trial_requested:
+        _try_services(repo, load_plan(repo))
     status = describe_approval(repo)
     print(f"The plan passes every check. {status}")
     if not status.startswith("Approved"):
         print(f"Next: commit, then `aba approve {repo}`.")
     return EXIT_DONE
+
+
+def _try_services(repo: Path, plan: Plan) -> None:
+    if not plan.services:
+        print("The plan uses no database or other service, so there is nothing to start.")
+        return
+    names = ", ".join(service.name for service in plan.services)
+    print(f"Starting {names} (the first time, Docker downloads the image)...", flush=True)
+    # Whoever asked may give up on a long download: end through `finally`, so nothing is left running.
+    previous_handler = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(EXIT_ERROR))
+    try:
+        try_services(CliDockerClient(), repo, plan.services)
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+    print(f"Started and answering: {names}. Removed again.")
+
+
+def _print_described_services(plan: Plan) -> None:
+    described = [service for service in plan.services if isinstance(service, DescribedService)]
+    if described:
+        print("Docker images this plan runs while building:\n\n"
+              + "\n".join(f"- {service.name}: {service.image}" for service in described) + "\n")
 
 
 def _effect_on_finished_app(repo: Path, git: HardenedGit) -> tuple[list[str], list[str]]:
@@ -435,6 +470,7 @@ def _approve(repo: Path, yes: bool, by: str | None, is_commit_requested: bool = 
             print("No approved version of the plan is in git history. The whole plan:\n")
             print(_plan_files_text(repo))
         _print_declared_changes(declared)
+        _print_described_services(plan)
         if is_dry_run:
             print("\nNot approved (dry run).")
             return EXIT_DONE

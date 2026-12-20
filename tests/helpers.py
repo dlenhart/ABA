@@ -1,5 +1,6 @@
 """Helpers for tests that need a target repo with a plan, or a real git repo."""
 
+import re
 import shutil
 import subprocess
 import yaml
@@ -46,6 +47,12 @@ def make_checkable_repo(destination: Path) -> Path:
     (repo / "tests" / "acceptance").mkdir(parents=True)
     (repo / "tests" / "acceptance" / "playwright.config.ts").write_text(CHECKABLE_RUNNER_CONFIG)
     return repo
+
+
+def database_recipes() -> list[list[dict]]:
+    """The `services` of every example in the planning skill's databases.md, in order."""
+    text = (Path(__file__).parents[1] / "skills" / "plan" / "databases.md").read_text()
+    return [yaml.safe_load(block)["services"] for block in re.findall(r"```yaml\n(services:.*?)```", text, re.DOTALL)]
 
 
 # --- git fixtures ---

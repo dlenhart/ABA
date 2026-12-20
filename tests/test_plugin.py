@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 from aba.verify import check_plan_files, parse_junit
-from tests.helpers import edit_plan, make_checkable_repo
+from tests.helpers import database_recipes, edit_plan, make_checkable_repo
 
 ROOT = Path(__file__).parents[1]
 PLUGIN_MANIFEST = ROOT / ".claude-plugin" / "plugin.json"
@@ -160,3 +160,12 @@ def test_wheel_carries_the_prompts_and_the_workbench(tmp_path):
         names = set(archive.namelist())
     expected = {f"aba/prompts/{role}.md" for role in ("coder", "reviewer", "qa", "test_reviewer")} | {"aba/workbench/base.Dockerfile"}
     assert expected <= names
+
+
+def test_database_recipes_fit_the_plan_contract(tmp_path):
+    recipes = database_recipes()
+    assert [[service["name"] for service in recipe] for recipe in recipes] == [["postgres", "redis"], ["mysql"], ["mariadb"], ["mongodb"]]
+    for number, recipe in enumerate(recipes):
+        repo = make_checkable_repo(tmp_path / str(number))
+        edit_plan(repo, lambda document: document.update(services=recipe))
+        assert check_plan_files(repo) == []

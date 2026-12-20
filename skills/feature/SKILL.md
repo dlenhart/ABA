@@ -111,13 +111,16 @@ If the change breaks nothing, say so plainly, and don't invent rows.
    - **Stored data:** when the shape of the data changes, the description says how existing data is converted
      when the app starts, and a scenario shows that data stored before is still there and correct.
    - Name in the description the old tests you found that need updating, and why.
+   - A new or different database, cache, or other service: follow
+     `${CLAUDE_PLUGIN_ROOT}/skills/plan/databases.md`, and let the user choose it.
    - A new tool or runtime goes in `aba/workbench.Dockerfile`, with the same limits as for a new app.
 
 Show the user the new items and scenarios as a table, and adjust until they agree.
 
 ## Step 6: Check, hand over, and build
 
-1. Run `aba check .` and fix every finding until it passes. It lists what the plan changes about today's app:
+1. Run `aba check .` and fix every finding until it passes. If this change adds or edits `services`, run
+   `aba check . --start-services` too, until they start. The check lists what the plan changes about today's app:
    make sure it matches what the user accepted in step 4. Set new ADRs to Accepted.
 2. Summarize: what will be built, what it changes or removes, and the riskiest assumption. Say that old tests
    are updated during the build, each change checked by a second agent, and listed in `aba/REPORT.md`.

@@ -25,8 +25,9 @@ you, like a password, or get truly stuck.
 | **APIs** | A link shortener, a webhook receiver, a backend for another app |
 | **Command-line tools** | A file renamer, a CSV converter, a report generator |
 
-Apps can store data in Postgres or Redis, and come packaged to run with Docker. Later, you can ask ABA to
-add, change, or remove features.
+**You pick the database:** Postgres, MySQL, MongoDB, Redis, SQLite, or any other with a Docker image.
+
+Apps come packaged to run with Docker. Later, you can ask ABA to add, change, or remove features.
 
 ABA can't work on code it didn't build, make phone or desktop apps, or put your app on the internet.
 
@@ -151,6 +152,7 @@ These are ABA's estimates for real builds on Sonnet, at API prices:
 | A notes web app with a database (3 pieces) | $2.51 |
 | Adding a delete button to that notes app | $0.70 |
 | Raising its note length limit | $0.26 |
+| Adding pinned notes to it | $0.76 |
 
 ## Before your first build
 

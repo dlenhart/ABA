@@ -91,6 +91,7 @@ def build_role_prompt(context: PromptContext, plan: Plan) -> str:
         review_diff_path=context.review_diff_path or NONE_TEXT,
         user_guidance=(context.user_guidance or "").strip() or NONE_TEXT,
         run_commands=_render_run_commands(plan),
+        service_connections=_render_service_connections(plan),
         packaging_rules=describe_compose_rules(plan),
         effect_on_finished_app=_render_effect_on_finished_app(context.item, plan),
     )
@@ -116,3 +117,11 @@ def _render_scenarios(scenarios: tuple[Scenario, ...]) -> str:
 
 def _render_run_commands(plan: Plan) -> str:
     return "\n".join(f"- {name}: {command}" for name, command in plan.run.model_dump().items())
+
+
+def _render_service_connections(plan: Plan) -> str:
+    if not plan.services:
+        return "The plan uses no database server or other service, so no connection variables are set."
+    variables = ", ".join(f"`${variable}` ({service.name})" for service in plan.services
+                          for variable in service.connection_variables)
+    return f"These are set inside the workbench, to reach the plan's services: {variables}."

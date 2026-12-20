@@ -35,8 +35,7 @@ Guidance from the user: $user_guidance
   `docker exec $workbench_name sh -c '<command>'`, exactly in that form (no `-i`, no heredoc piped
   in, nothing before `docker exec`): any other shell command is refused.
 - Run every command in the workbench: `docker exec $workbench_name sh -c '<command>'`. It runs in
-  `/workspace`, the repo. Nothing runs on the host. `$$DATABASE_URL` and `$$REDIS_URL` are already
-  set inside the workbench when the plan uses those services.
+  `/workspace`, the repo. Nothing runs on the host. $service_connections
 - The plan's commands:
 
 $run_commands
@@ -47,8 +46,8 @@ $run_commands
 - You own the app's dependencies, test dependencies included. If QA or an earlier finding asks for
   one, add it. A web app's `@playwright/test` must be exactly `$$ABA_PLAYWRIGHT_VERSION` (set in the
   workbench): the browsers there only work with that version.
-- Read service connections from `$$DATABASE_URL` and `$$REDIS_URL` at run time. Never write their
-  values (or any password) into a file: a step that does fails.
+- Read service connections from those variables at run time. Never write their values (or any
+  password) into a file: a step that does fails.
 - Do not edit `$acceptance_directory` or anything else under `tests/acceptance/`: those are QA's.
   Do not edit `aba/`, `docs/architecture/`, `docs/product/`, `CLAUDE.md`, `.claude/`, or `.git/`.
 - Do not run git. ABA commits after checking your work.

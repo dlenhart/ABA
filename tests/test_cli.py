@@ -10,9 +10,9 @@ from aba.llm import ClaudeUnavailable
 from aba.orchestrator import DirtyWorkingTree, RunOutcome
 from aba.plan import PlanNotApproved, load_plan, require_approved_plan
 from aba.repository import GitCommandFailed
-from aba.runtime import DockerResult, DockerUnavailable, WorkbenchBuildFailed
+from aba.runtime import DockerResult, DockerUnavailable, ServiceFailedToStart, WorkbenchBuildFailed
 from aba.verify import IntegrityViolation
-from tests.helpers import approve_plan, copy_valid_plan_repo, make_checkable_repo, run_git
+from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, make_checkable_repo, run_git
 
 
 class RecordingNotifier:
@@ -335,6 +335,45 @@ def test_check_of_an_approved_plan_names_no_next_step(tmp_path, capsys):
     assert cli.main(["check", str(repo)]) == 0
     output = capsys.readouterr().out
     assert "unchanged since." in output and "aba approve" not in output
+
+
+DESCRIBED_MONGODB = {"name": "mongodb", "image": "mongo:8.0", "port": 27017, "connection": {"MONGODB_URL": "mongodb://{host}"}}
+
+
+def test_check_starts_services_only_when_asked(tmp_path, monkeypatch, capsys):
+    tried = []
+    monkeypatch.setattr(cli, "try_services", lambda docker, repo, services: tried.append([s.name for s in services]))
+    repo = make_checkable_repo(tmp_path / "repo").resolve()
+    edit_plan(repo, lambda d: d.update(services=[DESCRIBED_MONGODB]))
+    assert cli.main(["check", str(repo)]) == 0 and tried == []
+    assert cli.main(["check", str(repo), "--start-services"]) == 0 and tried == [["mongodb"]]
+    assert "Started and answering: mongodb" in capsys.readouterr().out
+    edit_plan(repo, lambda d: d.update(services=[]))
+    assert cli.main(["check", str(repo), "--start-services"]) == 0 and len(tried) == 1
+    assert "nothing to start" in capsys.readouterr().out
+
+
+def test_service_that_does_not_start_is_a_plain_refusal(repo, tmp_path, monkeypatch, capsys):
+    def fail(*arguments):
+        raise ServiceFailedToStart("mongodb (mongo:8.0) stopped by itself\n\x1b]52;c;x\x07log")
+
+    monkeypatch.setattr(cli, "try_services", fail)
+    checkable = make_checkable_repo(tmp_path / "checkable").resolve()
+    edit_plan(checkable, lambda d: d.update(services=[DESCRIBED_MONGODB]))
+    assert cli.main(["check", str(checkable), "--start-services"]) == 1
+    output = capsys.readouterr()
+    assert output.err == "aba: mongodb (mongo:8.0) stopped by itself\n ]52;c;x log\n" and "passes every check" not in output.out
+
+    monkeypatch.setattr(cli, "run_plan", fail)
+    notifier = RecordingNotifier()
+    assert cli.main(["run", str(repo)], notifier) == 1
+    assert "didn't start" in notifier.messages[0][1]
+
+
+def test_approve_lists_described_images(repo, capsys):
+    edit_plan(repo, lambda d: d.update(services=[DESCRIBED_MONGODB]))
+    assert cli.main(["approve", str(repo), "--dry-run"]) == 0
+    assert "- mongodb: mongo:8.0" in capsys.readouterr().out
 
 
 def test_approve_first_time_shows_the_runner_configuration(tmp_path, monkeypatch, capsys):

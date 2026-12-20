@@ -50,6 +50,9 @@ Ask the user before running anything that spends Claude usage, and use Sonnet fo
   acceptance runner configurations the skill fills in; every `{{PLACEHOLDER}}` in them must be
   documented in `SKILL.md` (a test checks). `build.md` is how a build is started and watched,
   shared with `skills/feature/` (`/aba:feature`) and `skills/resume/` (`/aba:resume`): change it in one place.
+- `skills/plan/databases.md` is how the user's database is chosen and described, shared by `/aba:plan` and
+  `/aba:feature`. Each recipe in it is started by `tests/test_runtime_docker.py`: a new recipe needs a client and
+  queries there, and a place in the list in `tests/test_plugin.py`.
 - Skill text refers to plugin files as `${CLAUDE_PLUGIN_ROOT}/...` or by relative link: plugin
   files are copied to Claude's plugin cache on install, so never use a path into this checkout.
 - `plugin.json`'s version matches `pyproject.toml`'s (a test checks): the skills and the `aba`

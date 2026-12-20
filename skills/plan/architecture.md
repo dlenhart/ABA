@@ -86,7 +86,8 @@ When the software is deployed or operated by someone, also cover deployment, rol
 failure is noticed.
 
 The stack must build and run in ABA's workbench: its base image and what an app may add are listed
-under "The workbench" in `/aba:plan`. Backing services are Postgres and Redis only. The app ships
+under "The workbench" in `/aba:plan`. The database is the one the user chose:
+follow [databases.md](databases.md). The app ships
 as a `Dockerfile` and a `docker-compose.yml`.
 
 ## 5. Keep a pattern ledger

@@ -71,8 +71,8 @@ $run_commands
 - Create and edit files with the Write and Edit tools. Use Bash only for
   `docker exec $workbench_name sh -c '<command>'`, exactly in that form (no `-i`, no heredoc piped
   in, nothing before `docker exec`): any other shell command is refused.
-- Run commands in the workbench: `docker exec $workbench_name sh -c '<command>'`. `$$DATABASE_URL`
-  and `$$REDIS_URL` are set there when the plan uses those services.
+- Run commands in the workbench: `docker exec $workbench_name sh -c '<command>'`.
+  $service_connections
 - Do not edit app code, `aba/`, `docs/`, `CLAUDE.md`, `.claude/`,
   or `.git/`. Do not run git.
 

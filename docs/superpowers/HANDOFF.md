@@ -6,18 +6,14 @@ Read this first, then the design: `docs/superpowers/specs/2026-12-14-autonomous-
 
 **Resume here** (the user says "resume aba"; written 2026-12-20):
 
-1. `/aba:feature` (Plan 11) is committed (`320396b`). After it, the README was rewritten to be friendlier and its
-   details moved to `docs/reference.md`; check `git status` for whether that is committed.
-2. Next trial, by the user in `~/Desktop/current_programs/aba_test3`: `/aba:feature pin a note to the top`. It is
-   the first to change stored data: existing notes must survive, and S2 (newest first) changes. Then a trial
-   that removes something (the pin feature will do). Both spend the user's Claude usage.
-   Start Claude there with `claude --plugin-dir "<this clone>"`.
-3. After each trial, check the result from here: `git log`, `aba/REPORT.md`, and the
-   `aba/rounds/<item>/*-old-tests.patch` it links (is the test as strict as before?).
-4. Then plan todo 2 below, any database: write the plan, get a go-ahead, build.
+1. **Any database (Plan 12) is built and reviewed, not committed** (the user commits). Plan and decisions:
+   `docs/superpowers/plans/2026-12-20-plan-12-any-database.md`. What's left: one real build of a small app with MongoDB
+   or MySQL. It spends the user's Claude usage, so ask first.
+2. Optional: a "remove something" trial in `~/Desktop/current_programs/aba_test3` (removing the pin feature will do).
+   It also spends the user's Claude usage. The pin trial passed on 2026-12-20.
 
-Plans 1 to 11 are built and reviewed, the GitHub repo is public, and CI passed on the last push checked
-(`55bc299`). Tests at this point: 621 fast, 20 real-Docker.
+Plans 1 to 12 are built and reviewed, the GitHub repo is public, and CI passed on the last push checked
+(`55bc299`). Tests with Plan 12: 676 fast, 29 real-Docker.
 
 **The manual test plan (`docs/superpowers/TEST-PLAN.md`) was finished 2026-12-20; the user is happy with
 the results.** Three things it didn't show: a first-time workbench image build (test 3 reused an image),
@@ -33,7 +29,7 @@ the fixed discard path in a live build (the Docker and unit tests cover it), and
 
 Each gets its own plan in `docs/superpowers/plans/` and a go-ahead before any code.
 
-### 1. Add features to an app ABA built: done; two more real runs suggested
+### 1. Add features to an app ABA built: done; one more real run suggested
 
 `/aba:feature` plans an addition, change, or removal on a finished app; plan and decisions in
 `docs/superpowers/plans/2026-12-20-plan-11-features.md`. The user's rule, which applies to everything ABA
@@ -49,28 +45,20 @@ rest itself, old tests included.
       after `approve`. One round, 4 agent calls, about $0.26, two and a half minutes; QA updated S5's old test,
       the test review agreed, 11/11 scenarios passed. Found: the updated test kept a name saying 280, as QA was
       told; the prompt now lets it rename a test whose scenario the plan changes.
-- [ ] "Pin a note to the top" (changes stored data and S2's order; existing notes must survive).
+- [x] "Pin a note to the top", by the user on `aba_test3` (2026-12-20): one round, 3 agent calls, about $0.76, 14/14
+      scenarios in the workbench and packaged. No old acceptance test needed changing, and the user's own notes from
+      before the build were kept and could be pinned.
 - [ ] Remove something.
 
 Out of scope for now: apps ABA didn't build (no spec, plan, or acceptance tests to start from).
 
-### 2. Any database, chosen by the user
+### 2. Any database, chosen by the user: built, one real run left
 
-**Goal:** ABA doesn't care which database an app uses; planning asks the user.
-
-Today only `postgres` and `redis` are accepted (`Service` in `aba/plan.py`), and `ServiceManager` in
-`aba/runtime.py` has each one's image, volume, health check, credentials, and URL written into it.
-
-- [ ] Ask in `/aba:plan`: which database, with a recommendation, and "none" or SQLite as real answers.
-- [ ] Decide the design. Recommended: the plan describes a service generically (image, port, data folder,
-      health command, environment, the URL variable the app reads), with ready-made presets for the common
-      ones (Postgres, Redis, MySQL/MariaDB, MongoDB). A preset alone would keep ABA choosing for the user.
-- [ ] Keep the security rules for any image: private network, no host ports, no new privileges, generated
-      passwords never in the repo. Postgres's restricted `app` role has no generic equivalent; decide what a
-      custom service gets instead, and say so in the security model (`docs/reference.md`).
-- [ ] Command-line clients in the workbench: only Postgres's and Redis's are in the base image. Others go in
-      the app's `aba/workbench.Dockerfile`.
-- [ ] Plans already approved with `postgres` or `redis` must keep working unchanged.
+- [x] `services` takes any Docker image; Postgres and Redis stay built in. Recipes for MySQL, MariaDB, and MongoDB are
+      in `skills/plan/databases.md`, each tested with real Docker.
+- [x] `/aba:plan` and `/aba:feature` ask the user, and `aba check --start-services` proves the choice before `approve`.
+- [x] Fresh-context review (no Critical, 6 Important), fixed.
+- [ ] A real build with one of them.
 
 ## What ABA is
 

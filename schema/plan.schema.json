@@ -25,6 +25,84 @@
       "title": "Approval",
       "type": "object"
     },
+    "DescribedService": {
+      "additionalProperties": false,
+      "description": "Any other database or service, described by the plan: which Docker image to run, and how the app\nreaches it. Text values may use {password}, {admin_password}, {host}, and {port}; ABA fills them in.",
+      "properties": {
+        "command": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Command",
+          "type": "array"
+        },
+        "connection": {
+          "minProperties": 1,
+          "patternProperties": {
+            "^[A-Z_][A-Z0-9_]*$": {
+              "type": "string"
+            }
+          },
+          "title": "Connection",
+          "type": "object"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Data"
+        },
+        "environment": {
+          "default": {},
+          "patternProperties": {
+            "^[A-Za-z_][A-Za-z0-9_.-]*$": {
+              "type": "string"
+            }
+          },
+          "title": "Environment",
+          "type": "object"
+        },
+        "health": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Health",
+          "type": "array"
+        },
+        "image": {
+          "pattern": "^[a-z0-9][A-Za-z0-9._:/@-]*$",
+          "title": "Image",
+          "type": "string"
+        },
+        "name": {
+          "pattern": "^[a-z][a-z0-9-]{0,29}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Port",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "image",
+        "port",
+        "connection"
+      ],
+      "title": "DescribedService",
+      "type": "object"
+    },
     "Item": {
       "additionalProperties": false,
       "properties": {
@@ -178,6 +256,7 @@
     },
     "Service": {
       "additionalProperties": false,
+      "description": "A service ABA knows how to run: only its version is the plan's choice.",
       "properties": {
         "name": {
           "enum": [
@@ -259,7 +338,14 @@
     "services": {
       "default": [],
       "items": {
-        "$ref": "#/$defs/Service"
+        "oneOf": [
+          {
+            "$ref": "#/$defs/Service"
+          },
+          {
+            "$ref": "#/$defs/DescribedService"
+          }
+        ]
       },
       "title": "Services",
       "type": "array"

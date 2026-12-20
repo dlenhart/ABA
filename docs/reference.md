@@ -70,6 +70,7 @@ aba doctor [--build-image]       # check this Mac is ready to build; optionally 
 aba status <repo>                # where the build stands and what to do next (read-only; exit 0 done, 2 blocked)
 aba --version
 aba check <repo>                 # check the plan files before approving (read-only)
+aba check <repo> --start-services   # also start its databases in Docker to prove they work, then remove them
 aba approve <repo> [--commit] [--dry-run]   # show what changed since you last approved, and approve (--dry-run: only show)
 aba run <repo>                   # build it (run it again to resume after any stop)
 aba unblock <repo> <item>        # after a block: give the item a fresh 3 rounds
@@ -153,7 +154,7 @@ A minimal `aba/plan.yaml`:
 ```yaml
 schema_version: 1
 app_kind: web                      # web | api | cli
-services:                          # optional; ABA starts them and sets DATABASE_URL / REDIS_URL
+services:                          # optional; any database, see "Databases and other services"
   - {name: postgres, version: "16"}
 package: {service: web, port: 3000}   # web/api only: the docker-compose.yml service and its port
 run:                               # all run in the workbench, from the repo root
@@ -287,7 +288,10 @@ the rest of your machine, and what doesn't.
 - **ABA decides, not the agents:** it runs the tests itself, reads their reports without following
   links (and refuses odd or huge ones), and commits only what passes its checks. Service passwords
   live outside the repo and are blanked out of the reports and round files ABA writes into it.
-- **Postgres** runs on a private network, and the app connects as a role with no superuser rights.
+- **Databases** run on a private network with generated passwords, no ports on your Mac, none of your Mac's files,
+  and no way to gain privileges through setuid programs. With Postgres, the app connects as a role with no superuser
+  rights. With any other database, the account is whatever its recipe sets up: limited for MySQL and MariaDB, an
+  administrator for MongoDB. An administrator might be able to run programs inside the database's own container.
 - **The packaged app is checked before Docker runs it:** its `docker-compose.yml` must stay within
   an allowlist (see [its rules](#what-docker-composeyml-may-contain)); it and `.env` must be plain
   files; host ports are stripped in the final pass. `aba start` applies the same allowlist, then
@@ -337,13 +341,43 @@ about `.git`; a run refuses to start if git's own files changed since). The run 
 `.git/aba-run.lock`. If you resume a run that was cut off, your uncommitted changes are saved with
 `git stash`, never deleted.
 
+## Databases and other services
+
+The user chooses. `postgres` and `redis` are built in and need only a version. Any other service is described by its
+Docker image; [`skills/plan/databases.md`](../skills/plan/databases.md) has tested recipes for MySQL, MariaDB, and MongoDB,
+and explains every key:
+
+```yaml
+services:
+  - {name: redis, version: "7"}      # built in: sets REDIS_URL (postgres sets DATABASE_URL)
+  - name: mysql
+    image: mysql:8.4                 # a version tag is required, and not `latest`
+    port: 3306
+    data: /var/lib/mysql             # optional: kept in a volume between runs
+    environment: {MYSQL_DATABASE: app, MYSQL_USER: app, MYSQL_PASSWORD: "{password}", MYSQL_ROOT_PASSWORD: "{admin_password}"}
+    command: []                      # optional
+    health: [mysql, -h, 127.0.0.1, -uapp, "-p{password}", app, -e, "SELECT 1"]   # optional
+    connection: {DATABASE_URL: "mysql://app:{password}@{host}:{port}/app"}
+```
+
+- ABA fills in `{password}`, `{admin_password}`, `{host}`, and `{port}`, and sets the `connection` variables in the workbench.
+- A described service is ready when `health` succeeds and its port accepts connections from another container (a small
+  `busybox` container asks). It gets 3 minutes, 4 GB of memory, and 4096 processes.
+- Without `health`, only the port is checked, not that the app can log in.
+- A service that stops during a build is started again, with its data, before the next step.
+- `aba check --start-services` starts them with separate names, passwords, and data, then removes everything (the
+  downloaded images stay). If it's killed outright, containers named `aba-<id>-trial-<service>` can stay until the next
+  check. An existing data volume isn't used, so it can't show that a new major version reads old data.
+- `aba approve` lists the described images. There are no keys for mounts, ports on your Mac, or privileges.
+- SQLite needs no service. A database that needs several containers isn't supported.
+
 ## What ABA creates in Docker
 
 Every name uses the repo's identity, `<slug>-<hash>`: the folder name plus 8 hex of the folder's
 device and inode, so two repos that are both called `app` never share anything. For a repo:
-the workbench container `aba-<id>-workbench`, service containers `aba-<id>-postgres` /
-`aba-<id>-redis`, the network `aba-<id>-net` (all removed when a run ends; after a hard crash, at the
-start of the next run), the volumes `aba-<id>-postgres-data` / `aba-<id>-redis-data` (kept, so app
+the workbench container `aba-<id>-workbench`, a container `aba-<id>-<service>` for each service in the plan
+(such as `aba-<id>-postgres`), the network `aba-<id>-net` (all removed when a run ends; after a hard crash, at the
+start of the next run), a volume `aba-<id>-<service>-data` for each (kept, so app
 data survives between runs), and images `aba-workbench:<hash>` (kept and reused while the workbench
 Dockerfile is unchanged; about 4 GB each; when a repo's tag changes, ABA removes that repo's previous
 one). The final pass's packaged run is a compose project `aba-<id>-final`, with its own containers,
@@ -351,9 +385,9 @@ network, and volumes, all removed when the check ends (or at the next check, aft
 workbench is limited to 4096 processes and 8 GB of memory. To remove everything for a repo:
 
 ```
-docker rm -f aba-<id>-workbench aba-<id>-postgres aba-<id>-redis
+docker rm -f aba-<id>-workbench aba-<id>-<service>       # each service in the plan
 docker network rm aba-<id>-net
-docker volume rm aba-<id>-postgres-data aba-<id>-redis-data
+docker volume rm aba-<id>-<service>-data
 docker compose -p aba-<id>-final down -v
 docker image ls aba-workbench          # then docker image rm the ones you don't need
 ```
@@ -408,8 +442,8 @@ One module per agent harness stage (see the Vocabulary section of the design):
 
 The plugin sits beside the package: `.claude-plugin/` holds `plugin.json` and a `marketplace.json`
 that lists this repo itself. `skills/plan/` is `/aba:plan` (`SKILL.md`; `architecture.md`, the
-architecture method adapted from the `plan-architecture` skill; `build.md`, how a build is started
-and watched; and `templates/`), `skills/feature/` is `/aba:feature`, and `skills/resume/` is `/aba:resume`; both use the same `build.md`.
+architecture method adapted from the `plan-architecture` skill; `databases.md`, how the database is chosen and described; `build.md`, how a build is started
+and watched; and `templates/`), `skills/feature/` is `/aba:feature`, and `skills/resume/` is `/aba:resume`; both use the same `build.md`, and `/aba:feature` the same `databases.md`.
 
 Tests mirror the modules (`tests/test_<module>.py`; the plugin's in `tests/test_plugin.py`), with shared fakes in `tests/fakes.py` and repo
 helpers in `tests/helpers.py`. `aba/prompts/` holds the role prompts and `aba/workbench/` the workbench

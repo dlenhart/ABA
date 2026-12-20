@@ -520,6 +520,33 @@ def test_run_plan_wires_session_and_driver(setup, tmp_path, monkeypatch):
 
 
 
+def test_run_plan_keeps_described_service_passwords_secret(setup, tmp_path, monkeypatch):
+    import aba.orchestrator as orchestrator
+    from tests.fakes import FakeDocker
+    from tests.helpers import approve_plan, edit_plan
+
+    repo, _, _ = setup
+    edit_plan(repo, lambda d: d.update(services=[{"name": "mongodb", "image": "mongo:8.0", "port": 27017,
+                                                  "connection": {"MONGODB_URL": "mongodb://app:{password}@{host}"}}]))
+    approve_plan(repo)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "plan")
+    monkeypatch.setattr(orchestrator, "default_control_root", lambda repo_root: tmp_path / "control-root")
+    docker = FakeDocker()
+
+    passwords = []
+
+    def leak_password(invocation, directory):
+        url = next(value for call in docker.commands("run -d") for value in call if value.startswith("MONGODB_URL="))
+        passwords.append(url.partition("app:")[2].partition("@")[0])
+        return reply(f"STATUS: NEEDS_HUMAN can't reach the database with {passwords[0]}")(invocation, directory)
+
+    orchestrator.run_plan(repo, docker=docker, runner=FakeClaudeRunner([leak_password]), clock=CLOCK,
+                          user_claude_md=tmp_path / "none.md")
+    history = run_git(repo, "log", "-p")
+    assert len(passwords[0]) > 20 and passwords[0] not in history and "[redacted]" in history
+
+
 def test_dead_workbench_skips_the_agent_call(setup):
     repo, _, make = setup
     driver, runner, workbench = make([], [])

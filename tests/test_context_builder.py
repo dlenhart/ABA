@@ -147,7 +147,7 @@ def test_qa_mentions_scenario_tags_folder_and_report_path(plan):
 
 def test_literal_dollar_signs_escaped(plan):
     text = build_role_prompt(context(plan, Role.CODER), plan)
-    assert "$DATABASE_URL" in text and "$ABA_REPORT_PATH" in text and "$$" not in text
+    assert "$ABA_REPORT_PATH" in text and "$$" not in text
 
 
 @pytest.mark.parametrize("role", [Role.CODER, Role.QA])
@@ -160,3 +160,15 @@ def test_packaging_rules_in_coder_and_reviewer_prompts(plan):
     for role in (Role.CODER, Role.REVIEWER):
         prompt = build_role_prompt(context(plan, role), plan)
         assert "docker-compose.yml" in prompt and "non-root `USER`" in prompt
+
+
+@pytest.mark.parametrize("role", [Role.CODER, Role.QA])
+def test_prompt_names_the_variables_of_the_plans_services(plan, role):
+    from aba.plan import DescribedService, Service
+
+    mongodb = DescribedService(name="mongodb", image="mongo:8.0", port=27017, connection={"MONGODB_URL": "mongodb://{host}"})
+    with_services = plan.model_copy(update={"services": (Service(name="redis", version="7"), mongodb)})
+    text = build_role_prompt(context(plan, role), with_services)
+    assert "`$REDIS_URL` (redis), `$MONGODB_URL` (mongodb)" in text and "DATABASE_URL" not in text
+    without = build_role_prompt(context(plan, role), plan.model_copy(update={"services": ()}))
+    assert "no database server" in without

@@ -42,11 +42,21 @@ def test_image_with_app_dockerfile_builds_and_runs(tmp_path):
 import subprocess  # noqa: E402
 import time  # noqa: E402
 
-from aba.plan import Service, load_plan  # noqa: E402
+from aba.plan import DescribedService, Service, load_plan  # noqa: E402
 from aba.repository import ControlDirectory, HardenedGit  # noqa: E402
-from aba.runtime import DockerWorkbench, ServiceManager, WorkbenchSession, remove_leftover_workbench  # noqa: E402
+from aba.runtime import (  # noqa: E402
+    DescribedServiceStrategy,
+    DockerWorkbench,
+    ServiceFailedToStart,
+    ServiceManager,
+    WorkbenchSession,
+    generate_credentials,
+    remove_leftover_workbench,
+    try_services,
+    workbench_name_for,
+)
 from aba.verify import IntegrityGuard  # noqa: E402
-from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, run_git  # noqa: E402
+from tests.helpers import approve_plan, copy_valid_plan_repo, database_recipes, edit_plan, run_git  # noqa: E402
 
 
 def test_postgres_and_redis_become_healthy_and_stop():
@@ -82,6 +92,78 @@ def test_postgres_and_redis_become_healthy_and_stop():
         manager.stop_all()
         manager.remove_network()
     assert "aba-dockertest-postgres" not in subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
+
+
+# Run by a client in another container, as the app would: create a row, then read it after a restart.
+DATABASE_CLIENTS = {
+    "mysql": ("mysql:8.4", "mysql -h aba-mysql -uapp -p{password} app -N -e \"{query}\""),
+    "mariadb": ("mariadb:11.4", "mariadb -h aba-mariadb -uapp -p{password} app -N -e \"{query}\""),
+    "mongodb": ("mongo:8.0", "mongosh --quiet \"$MONGODB_URL\" --eval \"{query}\""),
+}
+SQL = ("CREATE TABLE notes (text VARCHAR(20)); INSERT INTO notes VALUES ('kept')", "SELECT text FROM notes")
+DATABASE_QUERIES = {
+    "mysql": SQL, "mariadb": SQL,
+    "mongodb": ("db.notes.insertOne({text: 'kept'})", "db.notes.findOne().text"),
+}
+
+
+@pytest.mark.parametrize("name", list(DATABASE_CLIENTS))
+def test_database_recipe_accepts_the_app_and_keeps_its_data(name):
+    [service] = [DescribedService.model_validate(service) for recipe in database_recipes() for service in recipe
+                 if service["name"] == name]
+    docker = CliDockerClient()
+    credentials = generate_credentials((service,))
+    manager = ServiceManager(docker, "aba-dockertest-recipes-workbench", credentials)
+
+    def run_query(query: str):
+        image, command = DATABASE_CLIENTS[name]
+        filled = command.format(password=credentials[f"{name}.password"], query=query)
+        variables = [argument for key, value in environment.items() for argument in ("-e", f"{key}={value}")]
+        return docker.run(["run", "--rm", "--network", manager.network, *variables, "--entrypoint", "sh", image, "-c", filled], 120)
+
+    try:
+        manager.ensure_network()
+        write, read = DATABASE_QUERIES[name]
+        environment = manager.start((service,))
+        written = run_query(write)
+        assert written.succeeded, written.stderr
+        manager.stop_all()
+        environment = manager.start((service,))
+        assert run_query(read).stdout.strip() == "kept"
+    finally:
+        manager.stop_all()
+        docker.run(["volume", "rm", "-f", f"aba-dockertest-recipes-{name}-data"], 60)
+        manager.remove_network()
+
+
+@pytest.mark.parametrize("name, variable", [
+    ("mysql", "MYSQL_PASSWORD"), ("mariadb", "MARIADB_PASSWORD"), ("mongodb", "MONGO_INITDB_ROOT_PASSWORD")])
+def test_database_recipe_is_not_ready_when_the_app_cannot_log_in(tmp_path, monkeypatch, name, variable):
+    monkeypatch.setattr(DescribedServiceStrategy, "startup_timeout_seconds", 45)
+    [recipe] = [service for recipe in database_recipes() for service in recipe if service["name"] == name]
+    recipe["environment"][variable] = "another-password"
+    with pytest.raises(ServiceFailedToStart, match="was not healthy"):
+        try_services(CliDockerClient(), copy_valid_plan_repo(tmp_path / "repo"), (DescribedService.model_validate(recipe),))
+
+
+@pytest.mark.parametrize("changes, problem", [
+    ({}, None),
+    ({"command": ("--no-such-option",)}, "stopped by itself"),
+    ({"port": 6380}, "was not healthy"),  # a wrong port is caught although its own health check passes
+])
+def test_trial_of_a_service_leaves_nothing_behind(tmp_path, monkeypatch, changes, problem):
+    monkeypatch.setattr(DescribedServiceStrategy, "startup_timeout_seconds", 10)
+    service = DescribedService(name="cache", image="redis:7", port=6379, data="/data", health=("redis-cli", "ping"),
+                               connection={"CACHE_URL": "redis://{host}:{port}"}).model_copy(update=changes)
+    repo = copy_valid_plan_repo(tmp_path / "repo")
+    if problem is None:
+        try_services(CliDockerClient(), repo, (service,))
+    else:
+        with pytest.raises(ServiceFailedToStart, match=problem):
+            try_services(CliDockerClient(), repo, (service,))
+    trial = workbench_name_for(repo).removesuffix("-workbench")
+    for listing in (["ps", "-a"], ["volume", "ls"], ["network", "ls"]):
+        assert trial not in CliDockerClient().run(listing, 30).stdout
 
 
 @pytest.fixture()

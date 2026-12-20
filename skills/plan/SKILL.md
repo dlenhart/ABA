@@ -53,7 +53,8 @@ fits, but write the result here, not where that skill saves its designs. Settle:
 - its kind: `web` (people use it in a browser), `api` (programs call it over HTTP), or `cli`
   (a command in a terminal)
 - its screens, endpoints, or commands, and the key flows through them
-- the data it keeps, and what must survive a restart
+- the data it keeps, what must survive a restart, and which database to use:
+  [databases.md](databases.md) says what to offer and how to ask
 - UI direction: a named look, or "a well-established component library" (agents follow what is
   named and otherwise don't invent a style)
 - non-goals: what this version will not do
@@ -93,7 +94,7 @@ Show the user the items and their scenarios as a table, and adjust until they ag
 ```yaml
 schema_version: 1
 app_kind: web                      # web | api | cli
-services:                          # optional; ABA starts them and sets DATABASE_URL / REDIS_URL
+services:                          # optional: the database the user chose, see databases.md
   - {name: postgres, version: "16"}
 package: {service: web, port: 3000}   # web/api only: the docker-compose.yml service and its port
 run:                               # all run in the workbench, from the repo root
@@ -131,7 +132,7 @@ The run commands:
   both are `"true"`.
 - `unit_tests` writes JUnit XML to `$ABA_REPORT_PATH`.
 - `acceptance_tests` is the command that goes with the runner template below.
-- `services`: `postgres` and `redis` only. `package` is required for `web` and `api`.
+- `services`: any database with a Docker image. [databases.md](databases.md) has the recipes. `package` is required for `web` and `api`.
 
 ### `.gitignore`
 
@@ -174,7 +175,8 @@ user wants one, say so and stop.
 ## Step 5: Check
 
 Run `aba check .` and fix every finding it reports, then run it again, until it says the plan
-passes every check. Then change the ADRs' status from Proposed to Accepted.
+passes every check. If the plan has `services`, run `aba check . --start-services` too, and fix the
+plan until they start (see "Prove it works" in [databases.md](databases.md)). Then change the ADRs' status from Proposed to Accepted.
 
 ## Step 6: Hand over, approve, and build
 

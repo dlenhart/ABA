@@ -329,3 +329,66 @@ def test_dropping_a_finished_scenario_points_to_removes(repo):
 
     edit_plan(repo, drop_s2)
     assert any("`removes`" in finding and "S2" in finding for finding in find_undeclared_changes(built, load_plan(repo)))
+
+
+# --- described services ---
+
+def _described(**changes):
+    service = {"name": "mysql", "image": "mysql:8.4", "port": 3306, "data": "/var/lib/mysql",
+               "environment": {"MYSQL_PASSWORD": "{password}"}, "health": ["mysqladmin", "ping"],
+               "connection": {"DATABASE_URL": "mysql://app:{password}@{host}:{port}/app"}}
+    return {key: value for key, value in {**service, **changes}.items() if value is not None}
+
+
+def test_accepts_any_described_service_next_to_a_built_in_one(repo):
+    edit_plan(repo, lambda d: d.update(services=[{"name": "redis", "version": "7"}, _described()]))
+    redis, mysql = load_plan(repo).services
+    assert redis.connection_variables == ("REDIS_URL",) and mysql.connection_variables == ("DATABASE_URL",)
+
+
+@pytest.mark.parametrize("image", ["mongo:8.0", "ghcr.io/acme/db:1", "localhost:5000/db:2", "db@sha256:" + "a" * 64])
+def test_accepts_images_that_name_a_version(repo, image):
+    edit_plan(repo, lambda d: d.update(services=[_described(image=image)]))
+    assert load_plan(repo).services[0].image == image
+
+
+@pytest.mark.parametrize("changes", [
+    {"image": "mysql"}, {"image": "mysql:latest"}, {"image": "localhost:5000/db"}, {"image": "--privileged"}, {"image": "db@sha256:"},
+    {"name": "postgres"}, {"name": "trial-db"}, {"name": "workbench"}, {"name": "My_SQL"}, {"port": 0},
+    {"data": "data"}, {"data": "/"}, {"data": "/a/../b"}, {"data": "/a:/b"},
+    {"connection": {}}, {"connection": None}, {"connection": {"PATH": "/x"}}, {"connection": {"NODE_OPTIONS": "x"}},
+    {"connection": {"ABA_APP_URL": "x"}}, {"connection": {"DATABASE_URL": "{passwrod}"}},
+    {"connection": {"DATABASE_URL": "{ password }"}}, {"connection": {"DATABASE_URL": "{admin-password}"}},
+    {"connection": {"HTTP_PROXY": "x"}},
+    {"privileged": True}, {"volumes": ["/:/host"]}, {"ports": ["3306:3306"]},
+])
+def test_refuses_unsafe_or_unclear_described_services(repo, changes):
+    edit_plan(repo, lambda d: d.update(services=[_described(**changes)]))
+    with pytest.raises(PlanInvalid):
+        load_plan(repo)
+
+
+def test_two_services_cannot_set_the_same_variable(repo):
+    edit_plan(repo, lambda d: d.update(services=[{"name": "postgres", "version": "16"}, _described()]))
+    with pytest.raises(PlanInvalid, match="duplicate connection variable 'DATABASE_URL'"):
+        load_plan(repo)
+
+
+def test_unknown_built_in_service_says_how_to_describe_it(repo):
+    edit_plan(repo, lambda d: d.update(services=[{"name": "mysql", "version": "8"}]))
+    with pytest.raises(PlanInvalid, match="describe it with `image`"):
+        load_plan(repo)
+
+
+@pytest.mark.parametrize("service", [{"name": ["x"], "version": "1"}, {"name": "postgres", "version": "latest"}])
+def test_malformed_built_in_service_is_refused(repo, service):
+    edit_plan(repo, lambda d: d.update(services=[service]))
+    with pytest.raises(PlanInvalid):
+        load_plan(repo)
+
+
+def test_plans_approved_before_described_services_stay_approved():
+    """The hash ABA computed for this Postgres plan before `services` could describe an image."""
+    from tests.helpers import VALID_PLAN_FIXTURE
+
+    assert compute_plan_hash(VALID_PLAN_FIXTURE) == "sha256:41f4b28aa2d5e967bde8063ac2db2bd4002f02f2b1492c110569a57418ae5e9b"

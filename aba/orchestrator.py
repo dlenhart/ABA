@@ -5,7 +5,7 @@ accepted result (commit), with observability recording every call and findings f
 
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -423,7 +423,7 @@ class Driver:
             if decisions:
                 self._append_decisions(label, decisions)
 
-        state = apply_outcome(state, step.item_id, outcome, reason)
+        state = apply_outcome(state, step.item_id, outcome, self._redact(reason))
         if step.item_id != FINAL_ITEM_ID and state.items[step.item_id].status is ItemStatus.DONE:
             state = state.model_copy(update={
                 "known_tests": read_acceptance_test_names(self._workbench) or state.known_tests,
@@ -651,7 +651,7 @@ class Driver:
         if failure is not None:
             self._discard_step_changes()
             self._write_final_findings(round_number, Outcome.STEP_FAILED, failure, None, item_state.step_attempts)
-            state = apply_outcome(state, FINAL_ITEM_ID, Outcome.STEP_FAILED, failure)
+            state = apply_outcome(state, FINAL_ITEM_ID, Outcome.STEP_FAILED, self._redact(failure))
             outcome = Outcome.STEP_FAILED
         else:
             head = self._git.head()  # before the driver writes under aba/, which git calls check
@@ -764,7 +764,7 @@ class Driver:
             record_from_result(
                 run_id=state.run_id, item_id=step.item_id, round=round_number, role=str(step.role),
                 started_at=started_at, duration_seconds=round(duration, 3), result=result,
-                status_line=status_line, outcome=str(outcome),
+                status_line=self._redact(status_line) if status_line else status_line, outcome=str(outcome),
             )
         )
 
@@ -774,6 +774,9 @@ class Driver:
         path = self._repo / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(self._redact(text), encoding="utf-8")
+
+    def keep_secrets(self, secrets: Iterable[str]) -> None:
+        self._secrets = tuple({*self._secrets, *secrets})
 
     def _redact(self, text: str) -> str:
         """Test output often echoes connection strings; committed files must not carry passwords."""
@@ -863,6 +866,8 @@ def run_plan(
         early = driver.prepare()
         if early is not None:
             return early
+        # The approved plan is known only now, and its services may need passwords of their own.
+        driver.keep_secrets(load_or_create_credentials(control.services_env_path, repo, driver.plan.services).values())
         with WorkbenchSession(docker, driver.plan, repo, control) as workbench:
             return driver.run(workbench, lock_already_held=True)
 

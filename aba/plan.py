@@ -6,8 +6,8 @@ import re
 import yaml
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from typing import Literal, Protocol
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError, field_validator, model_validator
+from typing import Annotated, Literal, Protocol
 
 
 # --- plan model ---
@@ -37,9 +37,118 @@ class Approval(_Frozen):
     plan_hash: str
 
 
+BUILT_IN_SERVICE_VARIABLES = {"postgres": "DATABASE_URL", "redis": "REDIS_URL"}
+# The workbench's own container is named like a service would be.
+_RESERVED_SERVICE_NAMES = frozenset({*BUILT_IN_SERVICE_VARIABLES, "workbench"})
+SERVICE_PLACEHOLDERS = frozenset({"password", "admin_password", "host", "port"})
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+_PLACEHOLDER_LIKE = re.compile(r"\{\s*[\w-]+\s*\}")  # also the near misses: `{ password }`, `{admin-password}`
+# Variables that decide how the workbench, its tools, or ABA's gates run. A service may not set them.
+_WORKBENCH_VARIABLES = re.compile(
+    r"^(ABA_\w*|PLAYWRIGHT_\w*|PYTEST_\w*|PYTHON\w*|NODE_\w*|NPM_\w*|LD_\w*|GIT_\w*|JAVA_\w*|JDK_\w*|\w*_PROXY|CI|PATH|HOME|SHELL|USER|ENV|BASH_ENV|IFS|PORT|HOST)$"
+)
+EnvironmentName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")]
+ConnectionVariable = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+
+
 class Service(_Frozen):
+    """A service ABA knows how to run: only its version is the plan's choice."""
+
     name: Literal["postgres", "redis"]
     version: str
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _point_to_described_services(cls, name: object) -> object:
+        if not isinstance(name, str) or name not in BUILT_IN_SERVICE_VARIABLES:
+            raise ValueError(f"{name!r} isn't built in (postgres and redis are): describe it with `image`, `port`, "
+                             "and `connection`")
+        return name
+
+    @model_validator(mode="after")
+    def _postgres_version_starts_with_its_number(self) -> "Service":
+        if self.name == "postgres" and not re.match(r"\d+", self.version):
+            raise ValueError(f"postgres version {self.version!r} must start with a number, such as \"16\"")
+        return self
+
+    @property
+    def connection_variables(self) -> tuple[str, ...]:
+        return (BUILT_IN_SERVICE_VARIABLES[self.name],)
+
+
+class DescribedService(_Frozen):
+    """Any other database or service, described by the plan: which Docker image to run, and how the app
+    reaches it. Text values may use {password}, {admin_password}, {host}, and {port}; ABA fills them in."""
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{0,29}$")
+    image: str = Field(pattern=r"^[a-z0-9][A-Za-z0-9._:/@-]*$")
+    port: int = Field(ge=1, le=65535)
+    data: str | None = None
+    environment: dict[EnvironmentName, str] = {}
+    command: tuple[str, ...] = ()
+    health: tuple[str, ...] = ()
+    connection: dict[ConnectionVariable, str] = Field(min_length=1)
+
+    @field_validator("name")
+    @classmethod
+    def _name_is_free(cls, name: str) -> str:
+        if name in _RESERVED_SERVICE_NAMES or name.startswith("trial"):  # trial: see `try_services`
+            raise ValueError(f"{name!r} is taken: give a described service another name")
+        return name
+
+    @field_validator("image")
+    @classmethod
+    def _image_names_a_version(cls, image: str) -> str:
+        tag = image.rpartition("/")[2].partition(":")[2]
+        if not re.search(r"@sha256:[0-9a-f]{64}$", image) and ("@" in image or tag in ("", "latest")):
+            raise ValueError(f"{image!r} needs a version tag other than `latest`, so every build uses the same one")
+        return image
+
+    @field_validator("data")
+    @classmethod
+    def _data_is_a_folder_in_the_container(cls, data: str | None) -> str | None:
+        if data is None:
+            return None
+        path = PurePosixPath(data)
+        if not path.is_absolute() or len(path.parts) < 2 or ".." in path.parts or re.search(r"[:,\s]", data):
+            raise ValueError(f"{data!r} must be the full path of a folder inside the container")
+        return data
+
+    @field_validator("connection")
+    @classmethod
+    def _connection_leaves_the_workbench_alone(cls, connection: dict[str, str]) -> dict[str, str]:
+        for variable in connection:
+            if _WORKBENCH_VARIABLES.match(variable):
+                raise ValueError(f"{variable} is used by the workbench: choose another variable")
+        return connection
+
+    @model_validator(mode="after")
+    def _uses_known_placeholders(self) -> "DescribedService":
+        texts = (*self.environment.values(), *self.command, *self.health, *self.connection.values())
+        known = {f"{{{name}}}" for name in SERVICE_PLACEHOLDERS}
+        unknown = {found for text in texts for found in _PLACEHOLDER_LIKE.findall(text)} - known
+        if unknown:
+            raise ValueError(f"unknown placeholder {sorted(unknown)[0]}: ABA fills in "
+                             + ", ".join(f"{{{name}}}" for name in sorted(SERVICE_PLACEHOLDERS)))
+        return self
+
+    @property
+    def connection_variables(self) -> tuple[str, ...]:
+        return tuple(self.connection)
+
+
+def fill_placeholders(text: str, values: dict[str, str]) -> str:
+    return _PLACEHOLDER.sub(lambda match: values[match.group(1)], text)
+
+
+def _service_kind(service: object) -> str:
+    is_described = "image" in service if isinstance(service, dict) else isinstance(service, DescribedService)
+    return "described" if is_described else "built-in"
+
+
+AnyService = Annotated[
+    Annotated[Service, Tag("built-in")] | Annotated[DescribedService, Tag("described")], Discriminator(_service_kind)
+]
 
 
 class Package(_Frozen):
@@ -86,7 +195,7 @@ class Plan(_Frozen):
     schema_version: Literal[1]
     approved: Approval | None = None
     app_kind: Literal["web", "cli", "api"]
-    services: tuple[Service, ...] = ()
+    services: tuple[AnyService, ...] = ()
     package: Package | None = None
     run: RunCommands
     items: tuple[Item, ...]
@@ -106,6 +215,8 @@ class Plan(_Frozen):
         _require_unique(item_ids, "item")
         _require_unique(scenario_ids, "scenario")
         _require_unique([service.name for service in self.services], "service")
+        _require_unique([variable for service in self.services for variable in service.connection_variables],
+                        "connection variable")
         for reserved in RESERVED_ITEM_IDS & set(item_ids):
             raise PlanInvalid(f"item id {reserved!r} is reserved")
 

@@ -13,12 +13,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from aba.plan import WORKBENCH_DOCKERFILE
+from aba.plan import WORKBENCH_DOCKERFILE, DescribedService, fill_placeholders
 from aba.policy_gate import (
     ACCEPTANCE_TEST_DIRECTORY,
     InvalidPolicyInput,
@@ -27,7 +27,7 @@ from aba.policy_gate import (
 )
 
 if TYPE_CHECKING:  # repository.py imports this module, so the type is only named here
-    from aba.plan import Plan, Service
+    from aba.plan import AnyService, Plan
     from aba.repository import ControlDirectory
 
 
@@ -325,10 +325,21 @@ def _build_image_unless_present(docker: DockerClient, recipe: ImageRecipe) -> No
 
 
 # --- backing services ---
-# Postgres and Redis run as their own containers on a private network that only ABA's containers
-# join. They publish no ports to the host. Data lives in named volumes so it survives between runs.
+# Each service the plan names runs as its own container on a private network that only ABA's
+# containers join. They publish no ports to the host. Data lives in named volumes so it survives
+# between runs. One Strategy per kind of service says how to run it; `ServiceManager` does the rest.
 
 SERVICE_STARTUP_TIMEOUT_SECONDS = 60
+# Some databases (Cassandra, Oracle) need minutes for their first start, and their images are large.
+DESCRIBED_SERVICE_STARTUP_TIMEOUT_SECONDS = 180
+IMAGE_PULL_TIMEOUT_SECONDS = 1800
+DESCRIBED_SERVICE_MEMORY = "4g"
+DESCRIBED_SERVICE_PIDS_LIMIT = 4096
+# Asks from another container whether a port answers, for images with no client or shell of their own.
+PORT_CHECK_IMAGE = "busybox:1.37"
+SERVICE_LABEL = "aba.workbench"
+SERVICE_STOP_SECONDS = 10
+_LOG_TAIL_CHARACTERS = 2000
 # The superuser: ABA uses it only to set up the app's role; its password never leaves the
 # credentials file. The app (and so the agents) connect as APP_ROLE, which has no superuser rights
 # (a superuser can run programs in the service container with `COPY ... TO PROGRAM`).
@@ -355,8 +366,29 @@ def service_container_name(workbench_name: str, service_name: str) -> str:
     return workbench_name.removesuffix("-workbench") + f"-{service_name}"
 
 
-def load_or_create_credentials(credentials_path: Path, repo_root: Path) -> dict[str, str]:
-    """Read the repo's service credentials, generating them on first use. Never inside the repo."""
+def _password_key(service: "DescribedService") -> str:
+    return f"{service.name}.password"
+
+
+def _admin_password_key(service: "DescribedService") -> str:
+    return f"{service.name}.admin_password"
+
+
+def generate_credentials(services: "Sequence[AnyService]" = ()) -> dict[str, str]:
+    credentials = {key: secrets.token_urlsafe(24) for key in _GENERATED_CREDENTIALS}
+    for service in services:
+        if isinstance(service, DescribedService):
+            for key in (_password_key(service), _admin_password_key(service)):
+                # Letters and digits only, so it is safe in any URL, command, or configuration; the
+                # prefix satisfies databases that insist on upper case, lower case, and a digit.
+                credentials[key] = "Aa1" + secrets.token_hex(16)
+    return credentials
+
+
+def load_or_create_credentials(credentials_path: Path, repo_root: Path,
+                               services: "Sequence[AnyService]" = ()) -> dict[str, str]:
+    """Read the repo's service credentials, generating what `services` need and the file lacks.
+    Never inside the repo."""
     if credentials_path.resolve().is_relative_to(repo_root.resolve()):
         raise ValueError(f"service credentials must live outside the repo: {credentials_path}")
     if credentials_path.is_symlink():
@@ -365,7 +397,7 @@ def load_or_create_credentials(credentials_path: Path, repo_root: Path) -> dict[
     if credentials_path.is_file():
         pairs = (line.split("=", 1) for line in credentials_path.read_text().splitlines() if "=" in line)
         credentials = {key: value for key, value in pairs}
-    missing = {key: secrets.token_urlsafe(24) for key in _GENERATED_CREDENTIALS if key not in credentials}
+    missing = {key: value for key, value in generate_credentials(services).items() if key not in credentials}
     credentials = {**credentials, **missing}
     if missing or not credentials_path.is_file() or stat.S_IMODE(credentials_path.stat().st_mode) != _CREDENTIALS_FILE_MODE:
         _write_private_file(credentials_path, "".join(f"{key}={value}\n" for key, value in credentials.items()))
@@ -386,74 +418,63 @@ def _write_private_file(path: Path, text: str) -> None:
         raise
 
 
-class ServiceManager:
-    """Starts and stops one repo's backing services and the private network they share."""
+class ServiceStrategy(Protocol):
+    """How to run one kind of service."""
 
-    def __init__(self, docker: DockerClient, workbench_name: str, credentials: dict[str, str],
-                 sleep: Callable[[float], None] = time.sleep):
-        self._docker = docker
-        self._workbench_name = workbench_name
+    name: str
+    startup_timeout_seconds: int
+    helper_images: tuple[str, ...]  # what `is_ready` runs besides the service
+
+    def image(self) -> str: ...
+
+    def options(self, volume_prefix: str) -> list[str]:
+        """Arguments for `docker run`, before the image. `volume_prefix` goes before the data folder:
+        `<volume>:`, or nothing for data that goes away with the container."""
+
+    def command(self) -> list[str]:
+        """Arguments for the image itself."""
+
+    def is_ready(self, docker: DockerClient, container: str, network: str) -> bool: ...
+
+    def set_up(self, docker: DockerClient, container: str) -> None:
+        """Runs once the service is ready, on every start."""
+
+    def connection(self, container: str) -> dict[str, str]:
+        """The variables the app reads to reach the service."""
+
+
+class PostgresStrategy:
+    name = "postgres"
+    helper_images = ()
+    startup_timeout_seconds = SERVICE_STARTUP_TIMEOUT_SECONDS
+
+    def __init__(self, version: str, credentials: dict[str, str]):
+        self._version = version
         self._credentials = credentials
-        self._sleep = sleep
-        self.network = network_name(workbench_name)
 
-    def ensure_network(self) -> str:
-        if not self._docker.run(["network", "inspect", self.network], 30).succeeded:
-            _require(self._docker.run(["network", "create", self.network], 30), "create network")
-        return self.network
+    def image(self) -> str:
+        return f"postgres:{self._version}"
 
-    def start(self, services: "tuple[Service, ...]") -> dict[str, str]:
-        """Start each service (replacing leftovers from a crashed run) and wait until it's healthy.
-        Returns the environment the workbench needs to reach them."""
-        environment: dict[str, str] = {}
-        for service in services:
-            container = service_container_name(self._workbench_name, service.name)
-            self._docker.run(["rm", "-f", container], 60)
-            _require(self._docker.run(self._run_arguments(service, container), 300), f"start {service.name}")
-            self._wait_until_healthy(service.name, container)
-            if service.name == "postgres":
-                self._set_up_app_role(container)
-            environment.update(self._connection_environment(service.name, container))
-        return environment
+    def options(self, volume_prefix: str) -> list[str]:
+        major = int(re.match(r"\d+", self._version).group())
+        # Postgres 18 moved its data directory up one level; mounting the old path would leave
+        # data in an anonymous volume that isn't kept.
+        data_path = "/var/lib/postgresql" if major >= 18 else "/var/lib/postgresql/data"
+        return ["-v", f"{volume_prefix}{data_path}",
+                "-e", f"POSTGRES_USER={POSTGRES_USER}",
+                "-e", f"POSTGRES_PASSWORD={self._credentials['POSTGRES_PASSWORD']}",
+                "-e", f"POSTGRES_DB={POSTGRES_DATABASE}"]
 
-    def stop_all(self) -> None:
-        for service_name in ("postgres", "redis"):
-            self._docker.run(["rm", "-f", service_container_name(self._workbench_name, service_name)], 60)
+    def command(self) -> list[str]:
+        return []
 
-    def remove_network(self) -> None:
-        self._docker.run(["network", "rm", self.network], 30)
-
-    def _run_arguments(self, service: "Service", container: str) -> list[str]:
-        volume = f"{container}-data"
-        if service.name == "postgres":
-            major = int(service.version.split(".")[0])
-            # Postgres 18 moved its data directory up one level; mounting the old path would leave
-            # data in an anonymous volume that isn't kept.
-            data_path = "/var/lib/postgresql" if major >= 18 else "/var/lib/postgresql/data"
-            return ["run", "-d", "--name", container, "--network", self.network, *NO_NEW_PRIVILEGES,
-                    "-v", f"{volume}:{data_path}",
-                    "-e", f"POSTGRES_USER={POSTGRES_USER}",
-                    "-e", f"POSTGRES_PASSWORD={self._credentials['POSTGRES_PASSWORD']}",
-                    "-e", f"POSTGRES_DB={POSTGRES_DATABASE}",
-                    f"postgres:{service.version}"]
-        if service.name == "redis":
-            return ["run", "-d", "--name", container, "--network", self.network, *NO_NEW_PRIVILEGES,
-                    "-v", f"{volume}:/data", f"redis:{service.version}"]
-        raise ValueError(f"unsupported service {service.name!r}")
-
-    def _wait_until_healthy(self, service_name: str, container: str) -> None:
+    def is_ready(self, docker: DockerClient, container: str, network: str) -> bool:
         # Over TCP: on first start, Postgres's setup runs a temporary server that only answers on its
         # local socket, before the database exists.
-        check = (["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DATABASE]
-                 if service_name == "postgres" else ["exec", container, "redis-cli", "ping"])
-        deadline = time.monotonic() + SERVICE_STARTUP_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if self._docker.run(check, 10).succeeded:
-                return
-            self._sleep(1)
-        raise ServiceFailedToStart(f"{service_name} ({container}) not healthy after {SERVICE_STARTUP_TIMEOUT_SECONDS}s")
+        return docker.run(["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", POSTGRES_USER,
+                           "-d", POSTGRES_DATABASE], 10).succeeded
 
-    def _set_up_app_role(self, container: str) -> None:
+    def set_up(self, docker: DockerClient, container: str) -> None:
         """Create (or update) the app's role and give it the database. Safe to repeat: the password
         is set every time, so it follows the credentials file."""
         password = self._credentials["POSTGRES_APP_PASSWORD"]
@@ -471,16 +492,241 @@ class ServiceManager:
         # password never appears in a process list.
         command = ["exec", "-i", container, "psql", "-h", "127.0.0.1", "-U", POSTGRES_USER, "-d", POSTGRES_DATABASE,
                    "-v", "ON_ERROR_STOP=1", "-q", "-f", "-"]
-        result = self._docker.run(command, 60, stdin="\n".join(statements) + "\n")
+        result = docker.run(command, 60, stdin="\n".join(statements) + "\n")
         if not result.succeeded:
             raise ServiceFailedToStart(f"postgres ({container}): setting up the app role failed: "
                                        f"{result.stderr.strip()[-500:]}")
 
-    def _connection_environment(self, service_name: str, container: str) -> dict[str, str]:
-        if service_name == "postgres":
-            password = self._credentials["POSTGRES_APP_PASSWORD"]
-            return {"DATABASE_URL": f"postgresql://{APP_ROLE}:{password}@{container}:5432/{POSTGRES_DATABASE}"}
+    def connection(self, container: str) -> dict[str, str]:
+        password = self._credentials["POSTGRES_APP_PASSWORD"]
+        return {"DATABASE_URL": f"postgresql://{APP_ROLE}:{password}@{container}:5432/{POSTGRES_DATABASE}"}
+
+
+class RedisStrategy:
+    name = "redis"
+    helper_images = ()
+    startup_timeout_seconds = SERVICE_STARTUP_TIMEOUT_SECONDS
+
+    def __init__(self, version: str):
+        self._version = version
+
+    def image(self) -> str:
+        return f"redis:{self._version}"
+
+    def options(self, volume_prefix: str) -> list[str]:
+        return ["-v", f"{volume_prefix}/data"]
+
+    def command(self) -> list[str]:
+        return []
+
+    def is_ready(self, docker: DockerClient, container: str, network: str) -> bool:
+        return docker.run(["exec", container, "redis-cli", "ping"], 10).succeeded
+
+    def set_up(self, docker: DockerClient, container: str) -> None:
+        return None
+
+    def connection(self, container: str) -> dict[str, str]:
         return {"REDIS_URL": f"redis://{container}:6379/0"}
+
+
+class DescribedServiceStrategy:
+    """A service the plan describes. Its host name is a short network alias: the container's name can
+    be longer than the 63 characters a host name may have. `aba-` keeps it apart from the app's own compose
+    services, whose network the workbench joins in the final pass."""
+
+    startup_timeout_seconds = DESCRIBED_SERVICE_STARTUP_TIMEOUT_SECONDS
+    helper_images = (PORT_CHECK_IMAGE,)
+
+    def __init__(self, service: "DescribedService", credentials: dict[str, str]):
+        self.name = service.name
+        self._service = service
+        self._host = f"aba-{service.name}"
+        self._values = {
+            "password": credentials[_password_key(service)],
+            "admin_password": credentials[_admin_password_key(service)],
+            "host": self._host,
+            "port": str(service.port),
+        }
+
+    def image(self) -> str:
+        return self._service.image
+
+    def options(self, volume_prefix: str) -> list[str]:
+        options = ["--network-alias", self._host, "--pids-limit", str(DESCRIBED_SERVICE_PIDS_LIMIT),
+                   "--memory", DESCRIBED_SERVICE_MEMORY]
+        if self._service.data is not None:
+            options += ["-v", f"{volume_prefix}{self._service.data}"]
+        for key, value in self._service.environment.items():
+            options += ["-e", f"{key}={self._fill(value)}"]
+        return options
+
+    def command(self) -> list[str]:
+        return [self._fill(argument) for argument in self._service.command]
+
+    def is_ready(self, docker: DockerClient, container: str, network: str) -> bool:
+        """The plan's own check, if any, and then the port, as the app will reach it: that also catches
+        a wrong `port`."""
+        health = [self._fill(argument) for argument in self._service.health]
+        if health and not docker.run(["exec", container, *health], 15).succeeded:
+            return False
+        return docker.run(["run", "--rm", "--network", network, *NO_NEW_PRIVILEGES, PORT_CHECK_IMAGE,
+                           "nc", "-z", "-w", "3", self._host, str(self._service.port)], 60).succeeded
+
+    def set_up(self, docker: DockerClient, container: str) -> None:
+        return None
+
+    def connection(self, container: str) -> dict[str, str]:
+        return {variable: self._fill(value) for variable, value in self._service.connection.items()}
+
+    def _fill(self, text: str) -> str:
+        return fill_placeholders(text, self._values)
+
+
+def service_strategy(service: "AnyService", credentials: dict[str, str]) -> ServiceStrategy:
+    if isinstance(service, DescribedService):
+        return DescribedServiceStrategy(service, credentials)
+    if service.name == "postgres":
+        return PostgresStrategy(service.version, credentials)
+    if service.name == "redis":
+        return RedisStrategy(service.version)
+    raise ValueError(f"unsupported service {service.name!r}")
+
+
+class ServiceManager:
+    """Starts and stops one repo's backing services and the private network they share."""
+
+    def __init__(self, docker: DockerClient, workbench_name: str, credentials: dict[str, str],
+                 sleep: Callable[[float], None] = time.sleep, is_data_kept: bool = True):
+        self._docker = docker
+        self._is_data_kept = is_data_kept
+        self._started: tuple[ServiceStrategy, ...] = ()
+        self._workbench_name = workbench_name
+        self._credentials = credentials
+        self._sleep = sleep
+        self.network = network_name(workbench_name)
+
+    def ensure_network(self) -> str:
+        if not self._docker.run(["network", "inspect", self.network], 30).succeeded:
+            _require(self._docker.run(["network", "create", self.network], 30), "create network")
+        return self.network
+
+    def start(self, services: "Sequence[AnyService]") -> dict[str, str]:
+        """Start each service (replacing leftovers from a crashed run, whatever its plan named) and
+        wait until it's ready. Returns the environment the workbench needs to reach them."""
+        self.stop_all()
+        environment: dict[str, str] = {}
+        for service in services:
+            strategy = service_strategy(service, self._credentials)
+            self._start_one(strategy)
+            self._started += (strategy,)
+            environment.update(strategy.connection(self._container(strategy)))
+        return environment
+
+    def ensure_running(self) -> None:
+        """Replace a service that stopped during the build (out of memory, say), so its failure isn't
+        taken for the app's. Its data is in its volume."""
+        for strategy in self._started:
+            running = self._docker.run(["inspect", "-f", "{{.State.Running}}", self._container(strategy)], 30)
+            if running.succeeded and running.stdout.strip() == "true":
+                continue
+            try:
+                self._start_one(strategy)
+            except ServiceFailedToStart as error:
+                raise WorkbenchUnavailable(f"a service stopped and could not be restarted: {error}") from error
+
+    def _container(self, strategy: ServiceStrategy) -> str:
+        return service_container_name(self._workbench_name, strategy.name)
+
+    def _start_one(self, strategy: ServiceStrategy) -> None:
+        container = self._container(strategy)
+        self._docker.run(["rm", "-f", container], 60)
+        for image in (strategy.image(), *strategy.helper_images):
+            self._pull_unless_present(image, strategy.name)
+        is_first_start = self._is_data_kept and not self._docker.run(
+            ["volume", "inspect", self._volume(container)], 30).succeeded
+        try:
+            started = self._docker.run(self._run_arguments(strategy, container), 300)
+            if not started.succeeded:
+                raise ServiceFailedToStart(f"docker could not start {strategy.name} ({strategy.image()}): "
+                                           f"{self._without_passwords(started.stderr).strip()[-1000:]}")
+            self._wait_until_ready(strategy, container)
+            strategy.set_up(self._docker, container)
+        except BaseException:
+            if is_first_start:
+                # Half-initialized data would be taken for a finished database on every later start.
+                self._docker.run(["rm", "-f", "-v", container], 60)
+                self._docker.run(["volume", "rm", "-f", self._volume(container)], 60)
+            raise
+
+    def stop_all(self) -> None:
+        """By label, so a service the current plan no longer names is stopped too."""
+        listed = self._docker.run(["ps", "-aq", "--filter", f"label={SERVICE_LABEL}={self._workbench_name}"], 30)
+        containers = listed.stdout.split()
+        if containers:
+            # Stopped before removal, so a database that saves now and then can write what it holds.
+            self._docker.run(["stop", "-t", str(SERVICE_STOP_SECONDS), *containers], 60)
+            # -v: an image may declare more data folders than the plan keeps. Named volumes stay.
+            self._docker.run(["rm", "-f", "-v", *containers], 60)
+
+    def remove_network(self) -> None:
+        self._docker.run(["network", "rm", self.network], 30)
+
+    @staticmethod
+    def _volume(container: str) -> str:
+        return f"{container}-data"
+
+    def _run_arguments(self, strategy: ServiceStrategy, container: str) -> list[str]:
+        return ["run", "-d", "--name", container, "--network", self.network,
+                "--label", f"{SERVICE_LABEL}={self._workbench_name}", *NO_NEW_PRIVILEGES,
+                *strategy.options(f"{self._volume(container)}:" if self._is_data_kept else ""), strategy.image(), *strategy.command()]
+
+    def _pull_unless_present(self, image: str, service_name: str) -> None:
+        if self._docker.run(["image", "inspect", image], 60).succeeded:
+            return
+        pulled = self._docker.run(["pull", "-q", image], IMAGE_PULL_TIMEOUT_SECONDS)
+        if not pulled.succeeded:
+            raise ServiceFailedToStart(f"docker could not download {image} for {service_name}: "
+                                       f"{pulled.stderr.strip()[-1000:]}")
+
+    def _wait_until_ready(self, strategy: ServiceStrategy, container: str) -> None:
+        deadline = time.monotonic() + strategy.startup_timeout_seconds
+        while time.monotonic() < deadline:
+            if strategy.is_ready(self._docker, container, self.network):
+                return
+            running = self._docker.run(["inspect", "-f", "{{.State.Running}}", container], 30)
+            if running.succeeded and running.stdout.strip() == "false":
+                raise ServiceFailedToStart(self._describe_failure(strategy, container, "stopped by itself"))
+            self._sleep(1)
+        raise ServiceFailedToStart(self._describe_failure(
+            strategy, container, f"was not healthy after {strategy.startup_timeout_seconds}s"))
+
+    def _describe_failure(self, strategy: ServiceStrategy, container: str, problem: str) -> str:
+        logs = self._docker.run(["logs", "--tail", "30", container], 30)
+        text = self._without_passwords(logs.stdout + logs.stderr).strip()[-_LOG_TAIL_CHARACTERS:] or "(nothing)"
+        data = (" If it can't use the data an earlier run left, remove that (this deletes it) with "
+                f"`docker volume rm {self._volume(container)}`." if self._is_data_kept else "")
+        return f"{strategy.name} ({strategy.image()}) {problem}.{data} Its last output:\n{text}"
+
+    def _without_passwords(self, text: str) -> str:
+        for password in self._credentials.values():
+            text = text.replace(password, "[redacted]")
+        return text
+
+
+def try_services(docker: DockerClient, repo_root: Path, services: "Sequence[AnyService]") -> None:
+    """Start the plan's services for real, with names, passwords, and data of their own, and remove
+    everything again. Its data goes in unnamed volumes, which Docker removes with the containers. Raises `ServiceFailedToStart` when one doesn't work. It never touches a build's
+    services, so it is safe while one runs."""
+    trial_name = workbench_name_for(repo_root).removesuffix("-workbench") + "-trial-workbench"
+    manager = ServiceManager(docker, trial_name, generate_credentials(services), is_data_kept=False)
+    try:
+        manager.ensure_network()
+        manager.start(services)  # first removes what a trial that was cut off left
+    except WorkbenchUnavailable as error:
+        raise ServiceFailedToStart(str(error)) from error
+    finally:
+        manager.stop_all()
+        manager.remove_network()
 
 
 def _require(result: DockerResult, action: str) -> DockerResult:
@@ -534,8 +780,9 @@ class DockerWorkbench:
     """The workbench container for one repo, driven through the `docker` CLI."""
 
     def __init__(self, docker: DockerClient, repo_root: Path, reports_directory: Path, image: str,
-                 network: str, environment: dict[str, str]):
+                 network: str, environment: dict[str, str], ensure_services: Callable[[], None] = lambda: None):
         self._docker = docker
+        self._ensure_services = ensure_services
         self._repo_root = repo_root.resolve()
         reports = reports_directory.resolve()
         if reports.is_relative_to(self._repo_root):
@@ -575,7 +822,9 @@ class DockerWorkbench:
         raise WorkbenchUnavailable(f"workbench {self.name} has no main process")
 
     def ensure_running(self) -> None:
-        """Restart the workbench once if it's gone (it holds no state beyond the mounts)."""
+        """Restart the workbench once if it's gone (it holds no state beyond the mounts), and any
+        backing service that stopped."""
+        self._ensure_services()
         if self._is_running():
             return
         self.start()
@@ -685,12 +934,13 @@ class WorkbenchSession:
         try:
             image = self._ensure_image()
             name = workbench_name_for(self._repo_root)
-            credentials = load_or_create_credentials(self._control.services_env_path, self._repo_root)
+            credentials = load_or_create_credentials(self._control.services_env_path, self._repo_root,
+                                                     self._plan.services)
             self._services = ServiceManager(self._docker, name, credentials)
             network = self._services.ensure_network()
             environment = self._services.start(self._plan.services)
             self._workbench = DockerWorkbench(self._docker, self._repo_root, self._control.reports_directory,
-                                              image, network, environment)
+                                              image, network, environment, self._services.ensure_running)
             self._workbench.start()
             return self._workbench
         except BaseException:
