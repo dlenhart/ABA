@@ -44,7 +44,7 @@ class Service(_Frozen):
 
 class Package(_Frozen):
     """Which `docker-compose.yml` service is the app, and the port it listens on inside the stack.
-    The final pass reaches the packaged app at `http://<service>:<port>` (ABA_APP_URL)."""
+    The final pass reaches the packaged app by its container's IP address and this port (ABA_APP_URL)."""
 
     service: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")
     port: int = Field(ge=1, le=65535)

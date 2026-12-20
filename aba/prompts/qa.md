@@ -30,6 +30,8 @@ The reviewed diff for this item (what changed since the item started): $review_d
   - pytest: a function name can't hold brackets, so parametrize it, which puts the id in the test's
     name (`test_adds_recipe[S1]`):
     `@pytest.mark.parametrize("scenario", ["S1"])` on `def test_adds_recipe(..., scenario):`.
+    More parameters are fine: pytest joins them with dashes (`test_rejects[abc-S1]`), and ABA counts
+    the id when it is a whole part between them.
 - Test what the scenario says, through the app's real interface: a browser for web apps, real
   invocations for CLIs, real requests for APIs. Don't call internal functions.
 - The plan's commands:

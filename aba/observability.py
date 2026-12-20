@@ -295,9 +295,13 @@ def _what_is_needed(item_id: str, reason: str) -> str:
 
 def render_report(plan: "Plan", state: "RunState", final: "FinalCheckResult", decisions: str,
                   summary: RunSummary, repo_name: str) -> str:
+    outcome = ("Every acceptance scenario passes in the workbench, and the packaged app's image builds (the "
+               "scenarios weren't run in it)." if plan.app_kind == "cli" else
+               "Every acceptance scenario passes, in the workbench and in the packaged app.")
     lines = [f"# {repo_name}: built by ABA", "",
-             f"Every acceptance scenario passes, in the workbench and in the packaged app. Run {state.run_id}.", "",
+             f"{outcome} Run {state.run_id}.", "",
              "## How to run it", "",
+             "In a terminal, in this folder (the app keeps running there until you press Ctrl+C):", "",
              "- Safer: `aba start .` checks `docker-compose.yml` first, then runs `docker compose up --build`.",
              "- Plain: `docker compose up --build`, if you'd rather skip the check."]
     if plan.app_kind == "cli":

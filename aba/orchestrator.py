@@ -402,7 +402,7 @@ class Driver:
                 return f"wrote a service password into {', '.join(leaking)}; read it from the environment instead", set()
         except IntegrityViolation as violation:
             return f"changed what the {role} may not: {', '.join(violation.changed)}", set()
-        self._guard.accept_current()
+        self._guard.accept_step_changes()
         denied = [denial.get("tool_name", "?") for denial in result.raw.get("permission_denials") or []]
         denials = check_denials(denied)
         if not denials.passed:
@@ -425,6 +425,7 @@ class Driver:
         """Put the tree back to the step's starting commit; protected paths must then match the
         pre-step baseline, or something (e.g. an ignored file) survived and the run stops."""
         self._git.discard_uncommitted_changes()
+        self._guard.return_to_step_start()
         self._guard.verify()
 
     def _quiesce(self) -> str | None:

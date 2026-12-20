@@ -834,17 +834,25 @@ class ComposeStack:
             if path.exists() and not path.is_file():
                 raise ComposeInvalid(f"{name} isn't a regular file")
 
-    def connect(self, workbench_name: str, service: str) -> None:
-        """Attach the workbench to every network the service's container is on."""
+    def connect(self, workbench_name: str, service: str) -> str:
+        """Attach the workbench to every network the service's container is on, and return the
+        container's IP address. Browsers must use the address, not the service name: Chromium forces
+        HTTPS for some bare names, `web` and `app` among them."""
         container = self._docker.run([*self._base(), "ps", "-q", service], 60)
         container_id = container.stdout.strip().splitlines()[0] if container.stdout.strip() else ""
         if not container.succeeded or not container_id:
             raise WorkbenchUnavailable(f"service {service} has no running container")
         inspected = _require(self._docker.run(["inspect", "-f", "{{json .NetworkSettings.Networks}}", container_id], 30),
                              f"inspect {service}")
-        for network in sorted(json.loads(inspected.stdout or "{}")):
+        networks = json.loads(inspected.stdout or "{}")
+        for network in sorted(networks):
             _require(self._docker.run(["network", "connect", network, workbench_name], 30), f"connect to {network}")
             self._connected.append((network, workbench_name))
+        addresses = [networks[network].get("IPAddress") for network in sorted(networks)]
+        address = next(filter(None, addresses), None)
+        if address is None:
+            raise WorkbenchUnavailable(f"service {service} has no IP address on its networks")
+        return address
 
     def down(self) -> None:
         """Disconnect the workbench and remove the stack and its volumes. Never raises."""

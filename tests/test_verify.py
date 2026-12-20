@@ -123,6 +123,41 @@ def test_acceptance_gate_fails_on_skipped_scenario(plan):
     assert "skipped test for scenario S2" in result.details
 
 
+FAILED_REPORT = ('<testsuites><testsuite><testcase name="[S1] adds"><failure message="short">'
+                 'Error: page.goto: net::ERR_SSL_PROTOCOL_ERROR</failure></testcase>'
+                 '<testcase name="[S2] persists"/></testsuite></testsuites>')
+
+
+def test_failed_command_names_the_failed_tests_before_its_output(plan):
+    failed = (CommandResult(1, "a long database log", False), FAILED_REPORT)
+    details = run_acceptance_gate(FakeWorkbench(scripted=[failed]), plan, ("S1", "S2")).details
+    assert details.startswith("failed: [S1] adds\n") and "ERR_SSL_PROTOCOL_ERROR" in details
+    assert "[S2]" not in details and details.endswith("a long database log")
+
+
+def test_failed_command_without_a_report_shows_its_output(plan):
+    failed = (CommandResult(1, "npm ERR!", False), None)
+    assert run_acceptance_gate(FakeWorkbench(scripted=[failed]), plan, ("S1",)).details == "npm ERR!"
+
+
+def test_failure_text_is_cut_short():
+    case = parse_junit(f'<testsuite><testcase name="a"><failure>{"x" * 5000}</failure></testcase></testsuite>').cases[0]
+    assert len(case.failure) == 800
+
+
+@pytest.mark.parametrize("name, counts", [
+    ("test_rejects[--percent-abc-allowed0-S1]", True),
+    ("test_rejects[S1-abc]", True),
+    ("test_rejects[a-S1-b]", True),
+    ("test_rejects[abc-S10]", False),
+    ("test_rejects[abc-XS1]", False),
+    ("test_S1_rejects[abc]", False),
+])
+def test_scenario_tag_among_several_pytest_parameters(plan, name, counts):
+    report = junit((name, "passed"))
+    assert run_acceptance_gate(FakeWorkbench(scripted=[passing(report)]), plan, ("S1",)).passed is counts
+
+
 def test_scenario_tag_needs_brackets(plan):
     report = junit(("S1 adds", "passed"))
     assert not run_acceptance_gate(FakeWorkbench(scripted=[passing(report)]), plan, ("S1",)).passed
@@ -316,6 +351,19 @@ def test_allowed_change_passes(repo):
     guard = IntegrityGuard(repo)
     (repo / "tests" / "acceptance").mkdir(parents=True)
     guard.verify(allowed=frozenset({"tests/acceptance"}))
+
+
+def test_discarded_step_is_compared_with_the_baseline_before_it(repo):
+    guard = IntegrityGuard(repo)
+    planted = repo / "aba" / "planted.md"
+    planted.write_text("x")
+    guard.accept_step_changes()
+    guard.verify()
+    guard.return_to_step_start()
+    with pytest.raises(IntegrityViolation):
+        guard.verify()
+    planted.unlink()
+    guard.verify()
 
 
 def test_accept_current_rebaselines(repo):
@@ -545,7 +593,7 @@ def test_compose_rules_name_the_package():
     from tests.helpers import VALID_PLAN_FIXTURE
 
     rules = describe_compose_rules(load_plan(VALID_PLAN_FIXTURE))
-    assert "`web` service" in rules and "http://web:3000" in rules
+    assert "`web` service" in rules and "IP address>:3000" in rules and "http://web" not in rules
 
 
 # --- output scan (Plan 4) ---
@@ -657,7 +705,7 @@ def final_harness(tmp_path, script, app_kind="web", resolved_change=None, compos
     docker = FakeDocker(responses={
         "compose version": [_DockerResult(0, "5.1.1\n", "", False)],
         f"{compose} -p aba-final config": [_DockerResult(0, _json.dumps(resolved), "", False)],
-        "inspect -f {{json .NetworkSettings.Networks}}": [_DockerResult(0, '{"aba-final_default": {}}', "", False)],
+        "inspect -f {{json .NetworkSettings.Networks}}": [_DockerResult(0, '{"aba-final_default": {"IPAddress": "172.20.0.3"}}', "", False)],
     })
     original_run = docker.run
 
@@ -752,7 +800,7 @@ def test_packaged_run_sets_app_url(tmp_path):
     workbench, docker, plan, stack = final_harness(tmp_path, final_script())
     result = run_final_check(workbench, plan, stack)
     packaged_environment = workbench.environments[5]
-    assert packaged_environment["ABA_APP_URL"] == "http://web:3000"
+    assert packaged_environment["ABA_APP_URL"] == "http://172.20.0.3:3000"
     assert result.app_url == "http://localhost:8080"
     assert ["network", "connect", "aba-final_default", workbench.name] in docker.calls
 

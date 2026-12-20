@@ -32,7 +32,7 @@ Run `aba status .` (if this folder has no `aba/plan.yaml`, say there's no ABA ap
 | Status | What you do |
 |---|---|
 | `running` | Say a build is running now, and that `/aba:resume` later will report it. Start nothing |
-| `done` | Summarize `aba/REPORT.md`, including the decisions the agents made that the plan didn't, and give `aba start .` to run the app |
+| `done` | Summarize `aba/REPORT.md`, including the decisions the agents made that the plan didn't, and say how to try the app, as the end of `${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md` describes |
 | `blocked` | Summarize `aba/BLOCKED.md`, then do what the exit-2 row of `${CLAUDE_PLUGIN_ROOT}/skills/plan/build.md` step 4 says (changing the plan needs the user's approval again, below) |
 | `cut off`, `stopped`, `not started` | Say which, in plain words, and ask whether to continue the build. A plain yes is enough: the plan is already approved |
 | `not approved`, `changed since approval` | See "Approving", below |

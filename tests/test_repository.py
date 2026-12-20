@@ -6,6 +6,7 @@ from aba.policy_gate import Role
 from aba.repository import (
     is_run_active,
     ControlDirectory,
+    GitCommandFailed,
     HardenedGit,
     RunAlreadyActive,
     RunLock,
@@ -13,7 +14,7 @@ from aba.repository import (
     run_lock_path,
 )
 from aba.verify import IntegrityGuard, IntegrityViolation
-from tests.helpers import make_committed_repo, plant_filter
+from tests.helpers import make_committed_repo, plant_filter, run_git
 
 
 # --- control directory ---
@@ -125,6 +126,45 @@ def test_discard_removes_untracked_but_keeps_ignored(tmp_path, hooks):
     assert (repo / "README.md").read_text() == "hello\n"
     assert not (repo / "junk.txt").exists()
     assert (repo / "ignored.txt").exists()
+
+
+def test_discard_keeps_empty_protected_directories(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    (repo / ".claude").mkdir()
+    git = hardened(repo, hooks)
+    (repo / "empty").mkdir()
+    git.discard_uncommitted_changes()
+    assert (repo / ".claude").is_dir() and not (repo / "empty").exists()
+
+
+def test_discard_removes_files_planted_in_protected_directories(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    git = hardened(repo, hooks)
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}")
+    (repo / "aba" / "extra.md").write_text("x")
+    git.discard_uncommitted_changes()
+    assert not (repo / ".claude" / "settings.json").exists() and not (repo / "aba" / "extra.md").exists()
+
+
+def test_stash_saves_everything_and_keeps_empty_protected_directories(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    (repo / ".claude").mkdir()
+    git = hardened(repo, hooks)
+    (repo / "README.md").write_text("changed")
+    (repo / "staged.txt").write_text("x")
+    run_git(repo, "add", "staged.txt")
+    (repo / "untracked.txt").write_text("x")
+    assert git.save_uncommitted_changes("cut off")
+    assert not git.is_dirty() and (repo / ".claude").is_dir()
+    saved = run_git(repo, "stash", "show", "--include-untracked", "--name-only").split()
+    assert set(saved) == {"README.md", "staged.txt", "untracked.txt"}
+
+
+def test_git_failure_carries_gits_own_message(tmp_path, hooks):
+    git = hardened(make_committed_repo(tmp_path / "repo"), hooks)
+    with pytest.raises(GitCommandFailed, match="no-such-commit"):
+        git.diff_since("no-such-commit")
 
 
 def test_discard_works_after_plan_tamper(tmp_path, hooks):

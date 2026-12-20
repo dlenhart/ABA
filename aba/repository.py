@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aba.plan import PLAN_PATHS, compute_plan_hash
 from aba.policy_gate import Role
-from aba.runtime import repo_identity
+from aba.runtime import READ_ONLY_IN_WORKBENCH, repo_identity
 from aba.verify import (
     GIT_EXECUTION_TARGETS,
     INTEGRITY_TARGETS,
@@ -144,6 +144,14 @@ def is_run_active(lock_path: Path) -> bool:
 _ALLOWED_WHILE_DISCARDING = frozenset(INTEGRITY_TARGETS) - frozenset(GIT_EXECUTION_TARGETS)
 
 
+class GitCommandFailed(subprocess.CalledProcessError):
+    """Raised when git fails on the target repo. The message carries git's own error text."""
+
+    def __str__(self) -> str:
+        explanation = (self.stderr or self.output or "").strip() or "git gave no error message"
+        return f"git failed (exit {self.returncode}): {explanation}"
+
+
 class HardenedGit:
     """Git on the target repo. Every call verifies protected paths first, then runs with hooks,
     fsmonitor, and signing disabled, so nothing an agent planted can run on the host."""
@@ -211,7 +219,9 @@ class HardenedGit:
         """Stash every uncommitted change, untracked files included. Returns True if anything was saved."""
         if not self.is_dirty():
             return False
-        self._git("stash", "push", "-q", "--include-untracked", "-m", message)
+        # A leftover workbench may still have the empty protected folders mounted (see below).
+        kept = [f":(exclude){directory}" for directory in self._empty_protected_directories()]
+        self._git("stash", "push", "-q", "--include-untracked", "-m", message, "--", ".", *kept)
         return True
 
     def diff_since(self, commit: str, excluded: tuple[str, ...] = ()) -> str:
@@ -252,7 +262,14 @@ class HardenedGit:
         file inside a protected path survives a reset and must still be checked.
         """
         self._git("reset", "-q", "--hard", "HEAD", allowed=_ALLOWED_WHILE_DISCARDING)
-        self._git("clean", "-q", "-f", "-d", allowed=_ALLOWED_WHILE_DISCARDING)
+        kept = [f"--exclude=/{directory}" for directory in self._empty_protected_directories()]
+        self._git("clean", "-q", "-f", "-d", *kept, allowed=_ALLOWED_WHILE_DISCARDING)
+
+    def _empty_protected_directories(self) -> list[str]:
+        """The empty folders ABA made so it could mount them read-only (e.g. `.claude`). Git doesn't
+        track them and would delete them, which Docker refuses while the workbench has them mounted."""
+        candidates = [(directory, self._repo_root / directory) for directory in READ_ONLY_IN_WORKBENCH]
+        return [directory for directory, path in candidates if path.is_dir() and not any(path.iterdir())]
 
     def _base_command(self) -> list[str]:
         return [
@@ -269,16 +286,14 @@ class HardenedGit:
         self._guard.verify()
         completed = subprocess.run([*self._base_command(), *arguments], capture_output=True, text=True)
         if completed.returncode not in (0, 1):
-            raise subprocess.CalledProcessError(completed.returncode, completed.args, completed.stdout, completed.stderr)
+            raise GitCommandFailed(completed.returncode, completed.args, completed.stdout, completed.stderr)
         return completed.stdout
 
     def _git(self, *arguments: str, allowed: frozenset[str] = frozenset()) -> str:
         self._guard.verify(allowed)
         completed = subprocess.run([*self._base_command(), *arguments], capture_output=True, text=True)
         if completed.returncode != 0:
-            raise subprocess.CalledProcessError(
-                completed.returncode, completed.args, completed.stdout, completed.stderr
-            )
+            raise GitCommandFailed(completed.returncode, completed.args, completed.stdout, completed.stderr)
         return completed.stdout
 
 

@@ -598,9 +598,10 @@ def test_old_compose_is_unavailable(tmp_path):
 def test_connect_and_down_disconnects(tmp_path):
     docker, stack, _ = compose_stack(tmp_path, {
         "compose -f": [DockerResult(0, "abc123\n", "", False)],
-        "inspect -f {{json .NetworkSettings.Networks}}": [DockerResult(0, '{"proj_default": {}, "proj_back": {}}', "", False)],
+        "inspect -f {{json .NetworkSettings.Networks}}": [DockerResult(
+            0, '{"proj_default": {"IPAddress": "172.20.0.3"}, "proj_back": {"IPAddress": ""}}', "", False)],
     })
-    stack.connect("aba-app-workbench", "web")
+    assert stack.connect("aba-app-workbench", "web") == "172.20.0.3"
     assert docker.commands("network connect") == [
         ["network", "connect", "proj_back", "aba-app-workbench"], ["network", "connect", "proj_default", "aba-app-workbench"]]
     stack.down()
@@ -610,6 +611,15 @@ def test_connect_and_down_disconnects(tmp_path):
     assert any(call[-3:] == ["down", "-v", "--remove-orphans"] for call in docker.calls)
     label = "label=com.docker.compose.project=aba-app-12345678-final"
     assert ["ps", "-aq", "--filter", label] in docker.calls and ["volume", "ls", "-q", "--filter", label] in docker.calls
+
+
+def test_connect_without_an_address_is_unavailable(tmp_path):
+    docker, stack, _ = compose_stack(tmp_path, {
+        "compose -f": [DockerResult(0, "abc123\n", "", False)],
+        "inspect -f {{json .NetworkSettings.Networks}}": [DockerResult(0, '{"proj_default": {}}', "", False)],
+    })
+    with pytest.raises(WorkbenchUnavailable, match="no IP address"):
+        stack.connect("aba-app-workbench", "web")
 
 
 def test_leftover_stack_removed_by_label(tmp_path):

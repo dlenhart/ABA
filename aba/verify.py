@@ -123,6 +123,7 @@ class IntegrityGuard:
         self._repo_root = repo_root.resolve()
         self._trusted_store = trusted_store
         self._baseline = take_snapshot(self._repo_root)
+        self._baseline_before_step: dict[str, str] | None = None
 
     def changed(self) -> list[str]:
         """Protected paths that differ from the baseline."""
@@ -133,7 +134,21 @@ class IntegrityGuard:
         if unexpected:
             raise IntegrityViolation(unexpected)
 
+    def accept_step_changes(self) -> None:
+        """Accept what a step changed, remembering the baseline from before it: the step can still
+        fail later and be discarded."""
+        before_step = self._baseline
+        self.accept_current()
+        self._baseline_before_step = before_step
+
+    def return_to_step_start(self) -> None:
+        """Forget the step's accepted changes, if any: it is being discarded."""
+        if self._baseline_before_step is not None:
+            self._baseline = self._baseline_before_step
+            self._baseline_before_step = None
+
     def accept_current(self) -> None:
+        self._baseline_before_step = None
         self._baseline = take_snapshot(self._repo_root)
         if self._trusted_store is not None:
             trusted = {target: self._baseline[target] for target in GIT_EXECUTION_TARGETS}
@@ -248,6 +263,9 @@ def check_step_changes(role: Role, item_id: str, changed: list[str], changed_fil
 # --- junit reports ---
 # Reads JUnit XML, the one test-report format every supported toolchain can write.
 
+MAX_FAILURE_CHARACTERS = 800
+
+
 class ReportUnreadable(ValueError):
     """Raised for a report that is malformed, unsafe, or contains no test cases."""
 
@@ -259,6 +277,7 @@ class TestCase:
     name: str
     outcome: Literal["passed", "failed", "skipped"]
     location: str = ""  # the test's file (JUnit `file`, else `classname`)
+    failure: str = ""  # what the report says went wrong, cut short
 
 
 @dataclass(frozen=True)
@@ -295,11 +314,18 @@ def _read_case(element: ElementTree.Element) -> TestCase:
     name = element.get("name", "")
     full_name = f"{class_name} {name}".strip()
     location = element.get("file") or class_name
-    if element.find("failure") is not None or element.find("error") is not None:
-        return TestCase(full_name, "failed", location)
+    failure = element.find("failure")
+    if failure is None:
+        failure = element.find("error")
+    if failure is not None:
+        return TestCase(full_name, "failed", location, _failure_text(failure))
     if element.find("skipped") is not None:
         return TestCase(full_name, "skipped", location)
     return TestCase(full_name, "passed", location)
+
+
+def _failure_text(failure: ElementTree.Element) -> str:
+    return (failure.text or failure.get("message") or "").strip()[:MAX_FAILURE_CHARACTERS]
 
 
 # --- gates ---
@@ -309,6 +335,7 @@ UNIT_REPORT = "unit.xml"
 ACCEPTANCE_REPORT = "acceptance.xml"
 GATE_TIMEOUT_SECONDS = 900
 DENIAL_THRESHOLD = 3
+MAX_DESCRIBED_FAILURES = 10  # further failed tests are listed by name only
 
 
 @dataclass(frozen=True)
@@ -347,10 +374,9 @@ def run_acceptance_gate(
     owners = {scenario_id: item.id for item in plan.items for scenario_id in item.acceptance}
     missing, skipped, outcomes = [], [], []
     for scenario_id in scenario_ids:
-        tag = f"[{scenario_id}]"
         tagged = [
             case for case in report.cases
-            if tag in case.name and _is_in_item_folder(case, owners[scenario_id])
+            if _is_tagged(case.name, scenario_id) and _is_in_item_folder(case, owners[scenario_id])
         ]
         if not tagged:
             missing.append(scenario_id)
@@ -364,6 +390,14 @@ def run_acceptance_gate(
             outcomes.append((scenario_id, "passed"))
     result = _judge(report, label, missing, skipped)
     return GateResult(result.passed, result.summary, result.details, tuple(outcomes))
+
+
+def _is_tagged(test_name: str, scenario_id: str) -> bool:
+    """Whether the name carries `[<id>]`, or the id as one whole part of pytest's final bracket:
+    pytest joins several parameters with `-`, as in `test_rejects[--percent-abc-S8]`."""
+    if f"[{scenario_id}]" in test_name:
+        return True
+    return re.search(rf"\[(?:.*-)?{re.escape(scenario_id)}(?:-.*)?\]$", test_name) is not None
 
 
 PLAYWRIGHT_VERSION_PROBE = (
@@ -422,7 +456,8 @@ def _run_tests(
     if result.timed_out:
         return None, GateResult(False, f"{label}: timed out after {GATE_TIMEOUT_SECONDS}s", result.output_tail)
     if result.exit_code != 0:
-        return None, GateResult(False, f"{label}: command exited {result.exit_code}", result.output_tail)
+        return None, GateResult(False, f"{label}: command exited {result.exit_code}",
+                                _failures_in_report(workbench, report_name) + result.output_tail)
     try:
         report_text = workbench.read_report(report_name)
     except UnsafeReport as error:
@@ -435,12 +470,31 @@ def _run_tests(
         return None, GateResult(False, f"{label}: report unreadable ({error})", result.output_tail)
 
 
+def _failures_in_report(workbench: Workbench, report_name: str) -> str:
+    """The failed tests, to put before a failed command's output: that is only its tail, and an app's
+    own logs can push the test names out of it. Empty when there is no usable report, which a
+    command that failed before its tests is expected to leave."""
+    try:
+        report = parse_junit(workbench.read_report(report_name) or "")
+    except (UnsafeReport, ReportUnreadable):
+        return ""
+    failed = _describe_failures(report)
+    return "\n".join([*failed, "", "End of the command's output:", ""]) if failed else ""
+
+
+def _describe_failures(report: TestReport) -> list[str]:
+    failed = [case for case in report.cases if case.outcome == "failed"]
+    return [f"failed: {case.name}" + (f"\n{case.failure}" if case.failure and index < MAX_DESCRIBED_FAILURES else "")
+            for index, case in enumerate(failed)]
+
+
 # A missing scenario is most often a passing test whose name lacks the tag, so the feedback says how
 # to tag one, and QA fixes it in its next round instead of the coder getting a round with no work.
 SCENARIO_TAG_HINT = (
     "A scenario counts only through a test in its item's folder (tests/acceptance/<item>/) whose name, as "
     "the JUnit report shows it, contains [<id>]. Playwright: test('[S1] ...'). pytest: "
-    "@pytest.mark.parametrize(\"scenario\", [\"S1\"]), which names the test test_x[S1]."
+    "@pytest.mark.parametrize(\"scenario\", [\"S1\"]), which names the test test_x[S1]; with more "
+    "parameters, as in test_x[abc-S1], the id must be a whole part between dashes."
 )
 
 
@@ -449,7 +503,7 @@ def _judge(report: TestReport, label: str, missing_scenarios: list[str], skipped
     problems: list[str] = []
     if report.ran == 0:
         problems.append("no tests ran (all skipped)")
-    problems += [f"failed: {case.name}" for case in report.cases if case.outcome == "failed"]
+    problems += _describe_failures(report)
     problems += [f"no test for scenario {scenario_id}" for scenario_id in missing_scenarios]
     if missing_scenarios:
         problems.append(SCENARIO_TAG_HINT)
@@ -581,7 +635,8 @@ def describe_compose_rules(plan: Plan) -> str:
     """The compose rules in plain words, for the coder's and reviewer's prompts."""
     if plan.package is not None:
         target = (f"The app is the `{plan.package.service}` service, listening on port {plan.package.port} inside the "
-                  f"stack. ABA tests it at `http://{plan.package.service}:{plan.package.port}`.")
+                  f"stack. ABA tests it at `http://<the container's IP address>:{plan.package.port}`, so it must "
+                  "answer whatever host name a request carries.")
     else:
         target = "This is a CLI app: ABA checks that the compose file builds."
     return "\n".join([
@@ -932,10 +987,10 @@ def run_packaged_check(workbench: Workbench, plan: Plan, stack: ComposeStack) ->
         if not up.succeeded:
             return GateResult(False, "packaged run: docker compose up failed", (up.stdout + up.stderr)[-4000:]), app_url
         try:
-            stack.connect(workbench.name, plan.package.service)
+            address = stack.connect(workbench.name, plan.package.service)
         except WorkbenchUnavailable as error:
             return GateResult(False, "packaged run: the app's container isn't running", str(error)), app_url
-        url = f"http://{plan.package.service}:{plan.package.port}"
+        url = f"http://{address}:{plan.package.port}"
         gate = run_acceptance_gate(
             workbench, plan, tuple(scenario.id for scenario in plan.scenarios), directory=FINAL_CHECKOUT,
             extra_environment={"ABA_APP_URL": url}, label=f"packaged acceptance tests (ABA_APP_URL={url})",

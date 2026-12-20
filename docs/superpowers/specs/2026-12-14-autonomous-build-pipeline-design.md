@@ -530,7 +530,8 @@ tests are frozen). The first check costs no round; round 3's failing check block
    runs `docker compose up --build --wait` on the host as project `aba-<id>-final`, with every
    service's host ports removed (`ports: !reset []`, Compose ≥ 2.24), attaches the workbench to the
    stack's networks, and re-runs the full acceptance suite with
-   `ABA_APP_URL=http://<package.service>:<package.port>`, proving the user's Docker path works, not
+   `ABA_APP_URL=http://<the container's IP address>:<package.port>` (revised 2026-12-20: Chromium
+   forces HTTPS for some service names, `web` included), proving the user's Docker path works, not
    just the dev setup. CLI: `docker compose build` only. The stack is always torn down, by project
    label too, so a broken compose file can't strand it.
 3. **Output scan:** deterministic scanners run over a fresh clone in the workbench: gitleaks (any

@@ -67,7 +67,7 @@
     },
     "Package": {
       "additionalProperties": false,
-      "description": "Which `docker-compose.yml` service is the app, and the port it listens on inside the stack.\nThe final pass reaches the packaged app at `http://<service>:<port>` (ABA_APP_URL).",
+      "description": "Which `docker-compose.yml` service is the app, and the port it listens on inside the stack.\nThe final pass reaches the packaged app by its container's IP address and this port (ABA_APP_URL).",
       "properties": {
         "port": {
           "maximum": 65535,

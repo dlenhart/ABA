@@ -203,6 +203,29 @@ def test_step_failure_retries_then_blocks(setup):
         "1-coder-failed-1.md", "1-coder-failed-2.md", "1-coder-failed-3.md"]
 
 
+def test_qa_reply_without_status_line_is_discarded_and_retried(setup):
+    repo, _, make = setup
+    driver, _, _ = make(
+        [coder(), reply(SHIP), qa(text="The suite passes, writing up the verdict."), qa(),
+         coder({"src/s.js": "x"}, text="STATUS: NEEDS_HUMAN x")],
+        [UNIT_OK, ACCEPT_I1])
+    driver.run()
+    item = load_run_state(repo).items["I1"]
+    assert (item.status, item.round) == (ItemStatus.DONE, 1)
+    assert "not a QA status line" in (repo / "aba/rounds/I1/1-qa-failed-1.md").read_text()
+
+
+def test_qa_step_with_too_many_denials_is_discarded_and_retried(setup):
+    repo, _, make = setup
+    denied_qa = reply(QA_PASS, {"tests/acceptance/I1/half.ts": "half"}, denied=("Bash", "Bash", "Write"))
+    driver, _, _ = make(
+        [coder(), reply(SHIP), denied_qa, qa(), coder({"src/s.js": "x"}, text="STATUS: NEEDS_HUMAN x")],
+        [UNIT_OK, ACCEPT_I1])
+    driver.run()
+    assert load_run_state(repo).items["I1"].status is ItemStatus.DONE
+    assert not (repo / "tests/acceptance/I1/half.ts").exists()
+
+
 def test_step_failures_do_not_consume_rounds(setup):
     repo, _, make = setup
     driver, runner, _ = make([unreadable(), coder(), reply(SHIP), qa(), coder({"src/s.js": "x"}, text="STATUS: NEEDS_HUMAN x")],

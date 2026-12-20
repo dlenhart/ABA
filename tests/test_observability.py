@@ -4,8 +4,13 @@ from pathlib import Path
 
 from aba.llm import parse_claude_output
 from aba.observability import (
-    BuildStatus, CallLog, CallRecord, describe_build_status, record_from_result, render_run_summary, summarize,
+    BuildStatus, CallLog, CallRecord, describe_build_status, record_from_result, render_report, render_run_summary,
+    summarize,
 )
+from aba.plan import load_plan
+from aba.run_state import RunState
+from tests.fakes import final_result
+from tests.helpers import copy_valid_plan_repo, edit_plan
 
 
 # --- call log ---
@@ -237,3 +242,17 @@ def test_unreadable_state_is_a_plain_refusal(approved_repo):
     (approved_repo / "aba/state.json").write_text("{not json")
     with pytest.raises(RunStateUnreadable, match="aba/state.json can't be read"):
         describe_build_status(approved_repo, is_running=False)
+
+
+# --- report ---
+
+@pytest.mark.parametrize("app_kind, claim", [
+    ("cli", "Every acceptance scenario passes in the workbench, and the packaged app's image builds"),
+    ("web", "Every acceptance scenario passes, in the workbench and in the packaged app."),
+])
+def test_report_claims_only_what_was_tested(tmp_path, app_kind, claim):
+    repo = copy_valid_plan_repo(tmp_path / "repo")
+    if app_kind == "cli":
+        edit_plan(repo, lambda document: (document.pop("package"), document.update(app_kind="cli")))
+    report = render_report(load_plan(repo), RunState(run_id="r", items={}), final_result(), "", summarize([]), "app")
+    assert claim in report

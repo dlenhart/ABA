@@ -1,7 +1,14 @@
-# ABA: App Builder Automation
+<p align="center">
+  <img src="ascii-logo.png" alt="ABA: App Builder Automation" width="291"><br>
+  <em>(App Builder Automation)</em>
+</p>
 
-[![tests](https://github.com/dlenhart/ABA/actions/workflows/test.yml/badge.svg)](https://github.com/dlenhart/ABA/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+
+<p align="center">
+  <a href="https://github.com/dlenhart/ABA/actions/workflows/test.yml"><img src="https://github.com/dlenhart/ABA/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
 Plan an app with Claude, approve the plan, and walk away: ABA builds it.
 
@@ -134,7 +141,7 @@ The rules ABA enforces, so the plan has to fit them:
 - **Test reports.** `unit_tests` and `acceptance_tests` must write JUnit XML to `$ABA_REPORT_PATH`.
   ABA runs them itself and reads the report; at least one test must run.
 - **Acceptance tests** live in `tests/acceptance/<item id>/`, and each test's name contains its
-  scenario id in brackets (`[S1] adds a recipe`). The acceptance command starts and stops the app
+  scenario id in brackets (`[S1] adds a recipe`, or pytest's `test_adds[soup-S1]`). The acceptance command starts and stops the app
   itself (e.g. Playwright's `webServer`), and when `ABA_APP_URL` is set it must test that URL and
   start nothing (that's how the final pass tests the packaged app).
 - **Packaging.** Every app ships a `Dockerfile` (ending with a non-root `USER`) and a
@@ -313,7 +320,8 @@ dirty tree, ...). It rings the terminal bell and shows a macOS notification when
   `aba/rounds/<item>/blocked-<n>/`, and every agent on that item gets your guidance. An unblocked
   `final` goes back to ABA's own check first, so a fix you committed is picked up without an agent.
 - **Done.** After the last item, ABA runs the final pass (below) and writes `aba/REPORT.md`: how to
-  run the app, each scenario's result in the workbench and in the packaged app, the decisions the
+  run the app, each scenario's result in the workbench and in the packaged app (a CLI's image is only
+  built, not tested), the decisions the
   agents made, scan warnings, and the run summary.
 
 ### The final pass
@@ -325,7 +333,8 @@ When every planned item is done, ABA checks the whole app itself, with no agent:
 2. A smoke test: `start` keeps running for 15 s and stops with `stop` (CLI apps: both exit 0).
 3. The packaged run: ABA validates `docker-compose.yml`. Web and API apps: `docker compose up` as
    its own project with host ports removed, then the acceptance suite again with
-   `ABA_APP_URL=http://<package.service>:<package.port>`. CLI apps: `docker compose build` only.
+   `ABA_APP_URL` set to the app container's IP address and `package.port` (not the service's name:
+   Chromium forces HTTPS for names like `web`). CLI apps: `docker compose build` only.
 4. An output scan: gitleaks (any finding fails) and Semgrep's default rules (ERROR fails; warnings go
    to the report). Suppression files and comments (`.semgrepignore`, `.gitleaksignore`, `nosemgrep`,
    `gitleaks:allow`) don't count.

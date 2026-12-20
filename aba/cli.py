@@ -31,6 +31,7 @@ from aba.plan import (
 from aba.policy_gate import ACCEPTANCE_TEST_DIRECTORY
 from aba.repository import (
     ControlDirectory,
+    GitCommandFailed,
     RunAlreadyActive,
     RunLock,
     default_control_root,
@@ -180,6 +181,11 @@ def _run(repo: Path, notifier: Notifier) -> int:
         print(f"aba: {message}", file=sys.stderr)
         notifier.notify(NOTIFICATION_TITLE, "Stopped: Docker isn't reachable.")
         return EXIT_DOCKER_UNAVAILABLE
+    except GitCommandFailed as error:
+        message = _printable(f"Stopped: {error}. Finished steps are committed. Fix the cause, then run `aba run {repo}` again.")
+        print(f"aba: {message}", file=sys.stderr)
+        notifier.notify(NOTIFICATION_TITLE, "Stopped: a git command failed. See the terminal.")
+        return EXIT_ERROR
     except KeyboardInterrupt:
         raise  # the user is at the terminal
     except BaseException as error:

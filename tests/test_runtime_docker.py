@@ -43,8 +43,9 @@ import subprocess  # noqa: E402
 import time  # noqa: E402
 
 from aba.plan import Service, load_plan  # noqa: E402
-from aba.repository import ControlDirectory  # noqa: E402
+from aba.repository import ControlDirectory, HardenedGit  # noqa: E402
 from aba.runtime import DockerWorkbench, ServiceManager, WorkbenchSession  # noqa: E402
+from aba.verify import IntegrityGuard  # noqa: E402
 from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, run_git  # noqa: E402
 
 
@@ -131,6 +132,38 @@ def test_protected_paths_read_only(alpine_workbench):
     result = workbench.execute("echo hacked > /workspace/aba/plan.yaml", {}, 30)
     assert result.exit_code != 0
     assert (repo / "aba" / "plan.yaml").read_text() == "plan: original\n"
+
+
+def test_discard_while_workbench_is_running(alpine_workbench, tmp_path):
+    """The protected folders ABA mounts (an empty `.claude/` in particular) are in use until the
+    workbench stops, so discarding a step must not try to delete them."""
+    workbench, repo = alpine_workbench
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "plan")
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    git = HardenedGit(repo, hooks, IntegrityGuard(repo))
+    workbench.execute("mkdir -p /workspace/src && echo x > /workspace/src/new.py", {}, 30)
+    assert (repo / ".claude").is_dir() and (repo / "src/new.py").exists()
+    git.discard_uncommitted_changes()
+    assert not (repo / "src").exists()
+    assert (repo / ".claude").is_dir()
+    assert workbench.execute("touch /workspace/.claude/settings.json", {}, 30).exit_code != 0
+    assert not (repo / ".claude/settings.json").exists()
+
+
+def test_stash_while_leftover_workbench_is_running(alpine_workbench, tmp_path):
+    """A closed session can leave its workbench running; resuming stashes what the step left."""
+    workbench, repo = alpine_workbench
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "plan")
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    git = HardenedGit(repo, hooks, IntegrityGuard(repo))
+    (repo / "new.py").write_text("x")
+    assert git.save_uncommitted_changes("cut off")
+    assert not (repo / "new.py").exists()
+    assert "new.py" in run_git(repo, "stash", "show", "--include-untracked", "--name-only")
 
 
 def test_second_session_after_crash_starts_cleanly(tmp_path):
@@ -258,6 +291,28 @@ def test_final_check_passes_for_hello_web(tmp_path):
     assert result.workbench_scenarios == {"S1": "passed"} and result.packaged_scenarios == {"S1": "passed"}
     assert result.app_url == "http://localhost:8000"
     assert leftovers(project) == ""
+
+
+def test_browser_reaches_a_packaged_service_named_web(tmp_path):
+    """Chromium forces HTTPS for the host name `web`, so ABA gives tests the container's address."""
+    from aba.runtime import ComposeStack, final_project_name
+
+    repo = hello_web_repo(tmp_path)
+    package = load_plan(repo).package
+    assert package.service == "web"
+    with real_workbench(repo, tmp_path) as (workbench, control):
+        stack = ComposeStack(CliDockerClient(), repo, final_project_name(repo), control.root / "compose-final.override.yml")
+        stack.write_ports_reset_override(["web"])
+        try:
+            assert stack.up(120).succeeded
+            address = stack.connect(workbench.name, "web")
+            browser = "$(ls /ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell) --no-sandbox --dump-dom"
+            by_address = workbench.execute(f"{browser} http://{address}:{package.port}/", {}, 60).output_tail
+            by_name = workbench.execute(f"{browser} http://web:{package.port}/", {}, 60).output_tail
+        finally:
+            stack.down()
+    assert "hello, world" in by_address, by_address
+    assert "hello, world" not in by_name  # if this fails, Chromium changed and the address is no longer needed
 
 
 def test_final_check_fails_for_privileged_compose(tmp_path):

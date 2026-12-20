@@ -9,6 +9,7 @@ import aba.cli as cli
 from aba.llm import ClaudeUnavailable
 from aba.orchestrator import DirtyWorkingTree, RunOutcome
 from aba.plan import PlanNotApproved, load_plan, require_approved_plan
+from aba.repository import GitCommandFailed
 from aba.runtime import DockerResult, DockerUnavailable
 from tests.helpers import approve_plan, copy_valid_plan_repo, make_checkable_repo, run_git
 
@@ -66,6 +67,18 @@ def test_docker_unavailable_at_start_exits_4(repo, monkeypatch):
     notifier = RecordingNotifier()
     assert cli.main(["run", str(repo)], notifier) == 4
     assert notifier.messages == [("ABA", "Stopped: Docker isn't reachable.")]
+
+
+def test_git_failure_prints_gits_message_and_how_to_resume(repo, monkeypatch, capsys):
+    def fail(path):
+        raise GitCommandFailed(1, ["git", "clean"], "", "warning: failed to remove .claude/: Permission denied\n")
+
+    monkeypatch.setattr(cli, "run_plan", fail)
+    notifier = RecordingNotifier()
+    assert cli.main(["run", str(repo)], notifier) == 1
+    error = capsys.readouterr().err
+    assert "failed to remove .claude/: Permission denied" in error and f"run `aba run {repo}` again" in error
+    assert notifier.messages == [("ABA", "Stopped: a git command failed. See the terminal.")]
 
 
 def test_unexpected_error_notifies_and_raises(repo, monkeypatch):
