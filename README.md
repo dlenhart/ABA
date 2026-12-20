@@ -29,7 +29,11 @@ you, like a password, or get truly stuck.
 
 Apps come packaged to run with Docker. Later, you can ask ABA to add, change, or remove features.
 
-ABA can't work on code it didn't build, make phone or desktop apps, or put your app on the internet.
+**What it can't do:**
+
+- **Work on your existing projects.** It can only change apps that ABA built.
+- **Make phone or desktop apps. (yet)**
+- **Put your app online.** It runs on your Mac, and hosting it somewhere is up to you.
 
 ## How it works
 
