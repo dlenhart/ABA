@@ -88,7 +88,8 @@ enforced by code, not interpreted. Agents do all judgment work; the driver does 
 - Stuck handling: an item gets **3 rounds**. On the 4th failure the pipeline **stops and waits for
   the user**, notifying them. "Park and keep going" is the fallback if stopping stalls too often.
 - No spend budget; the usage window ends runs, and runs must resume cleanly.
-- Apps may use **Postgres and Redis** as real, separate containers. **ABA starts them, not the
+- Apps may use **any database or service with a Docker image** (Postgres and Redis only, until Plan 12) as
+  real, separate containers. **ABA starts them, not the
   agents**: agents never get general Docker access (it would let them reach the Mac's files).
 - Every app ships a `Dockerfile` and `docker-compose.yml` (app + its services), so the user can run
   it with plain Docker. `aba start` is the safer way to run it (section 9).
@@ -204,8 +205,8 @@ aba/workbench.Dockerfile    # optional: what the app's workbench needs beyond AB
 
 - `approved`: who approved, when, and a hash of the plan files
 - `app_kind`: `web` | `cli` | `api` (drives how QA runs it)
-- `services`: backing services the app needs, from the set ABA supports (v1: `postgres`, `redis`,
-  each with a version)
+- `services`: backing services the app needs: `postgres` or `redis` with a version, or any other
+  described by its Docker image (added in Plan 12)
 - `run`: how to install, build, start, and stop the app, and run unit tests (all run in the
   workbench)
 - `package` (web and API apps; added in Plan 4): the `docker-compose.yml` service that is the app
@@ -308,6 +309,11 @@ built and run for QA) and Postgres. A Redis-heavy app swaps Postgres for Redis, 
 *Added in Plan 8:* the app connects to Postgres as `app`, a role with no superuser rights that owns
 the `app` database and its `public` schema; ABA uses the superuser only to set that role up, and the
 superuser's password stays in the credentials file (created `0600` from the start).
+
+*Added in Plan 12:* the user chooses the database. Postgres and Redis stay built in; the plan describes any
+other by image, port, data folder, health check, and connection variables, and `aba check --start-services`
+proves it starts before approval. Such a service has no guaranteed equivalent of the `app` role. Details:
+`docs/reference.md`, "Databases and other services".
 
 ### CLAUDE.md in ABA runs
 
@@ -651,7 +657,7 @@ README.md
 - **Guardrails are built and tested before anything else.**
 - **Agents can't edit `.claude/`, `.git/`, `CLAUDE.md`, `aba/`, or the plan docs.**
 - **Web lookup tools stay allowed** for reading documentation.
-- **Services are limited to Postgres and Redis in v1**; others need ABA support added.
+- **The user picks the database** (Plan 12): any with a Docker image. Until then, only Postgres and Redis.
 - **Workbench image = ABA base + the app's `aba/workbench.Dockerfile`**, built per plan and cached
   (decided with the user in Plan 3, replacing per-language fragments).
 - **Compose validation rules** (section 9), applied by `aba start` and the final pass.
