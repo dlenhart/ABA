@@ -44,7 +44,7 @@ import time  # noqa: E402
 
 from aba.plan import Service, load_plan  # noqa: E402
 from aba.repository import ControlDirectory, HardenedGit  # noqa: E402
-from aba.runtime import DockerWorkbench, ServiceManager, WorkbenchSession  # noqa: E402
+from aba.runtime import DockerWorkbench, ServiceManager, WorkbenchSession, remove_leftover_workbench  # noqa: E402
 from aba.verify import IntegrityGuard  # noqa: E402
 from tests.helpers import approve_plan, copy_valid_plan_repo, edit_plan, run_git  # noqa: E402
 
@@ -152,18 +152,33 @@ def test_discard_while_workbench_is_running(alpine_workbench, tmp_path):
     assert not (repo / ".claude/settings.json").exists()
 
 
-def test_stash_while_leftover_workbench_is_running(alpine_workbench, tmp_path):
-    """A closed session can leave its workbench running; resuming stashes what the step left."""
+def test_discard_of_tests_when_none_are_committed(alpine_workbench, tmp_path):
+    """QA's first tests may be all there is in the mounted folder: they go, the folder stays."""
     workbench, repo = alpine_workbench
     run_git(repo, "add", "-A")
     run_git(repo, "commit", "-q", "-m", "plan")
     hooks = tmp_path / "empty-hooks"
     hooks.mkdir()
     git = HardenedGit(repo, hooks, IntegrityGuard(repo))
-    (repo / "new.py").write_text("x")
+    (repo / "tests/acceptance/I1").mkdir(parents=True)
+    (repo / "tests/acceptance/I1/test_x.py").write_text("x")
+    git.discard_uncommitted_changes()
+    assert (repo / "tests/acceptance").is_dir() and not any((repo / "tests/acceptance").iterdir())
+
+
+def test_resume_while_leftover_workbench_is_running(alpine_workbench, tmp_path):
+    """A closed session can leave its workbench running; resuming removes it, then stashes."""
+    _, repo = alpine_workbench
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "plan")
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    (repo / "tests/acceptance/I1").mkdir(parents=True)
+    (repo / "tests/acceptance/I1/test_x.py").write_text("x")
+    git = HardenedGit(repo, hooks, IntegrityGuard(repo))
+    remove_leftover_workbench(CliDockerClient(), repo)
     assert git.save_uncommitted_changes("cut off")
-    assert not (repo / "new.py").exists()
-    assert "new.py" in run_git(repo, "stash", "show", "--include-untracked", "--name-only")
+    assert "test_x.py" in run_git(repo, "stash", "show", "--include-untracked", "--name-only")
 
 
 def test_second_session_after_crash_starts_cleanly(tmp_path):

@@ -632,8 +632,9 @@ def test_cut_off_step_that_changed_the_plan_recovers_before_approval_check(setup
     run_git(repo, "commit", "-q", "-m", "aba: begin I1 r1 coder")
     plan_path = repo / "aba/plan.yaml"
     plan_path.write_text(plan_path.read_text().replace("Add recipes", "Add recipes quickly"))
-    outcome, _ = run_plan_with_fakes(repo, tmp_path, monkeypatch, [coder(text="STATUS: NEEDS_HUMAN stop")])
+    outcome, docker = run_plan_with_fakes(repo, tmp_path, monkeypatch, [coder(text="STATUS: NEEDS_HUMAN stop")])
     assert outcome is RunOutcome.BLOCKED
+    assert docker.calls[0][:2] == ["rm", "-f"] and docker.calls[0][2].endswith("-workbench")  # before recovery
     assert "Add recipes quickly" not in plan_path.read_text()
     assert any(subject.startswith("aba: discard cut-off I1 r1 coder") for subject in subjects(repo))
 

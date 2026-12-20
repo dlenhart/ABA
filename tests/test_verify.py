@@ -140,9 +140,32 @@ def test_failed_command_without_a_report_shows_its_output(plan):
     assert run_acceptance_gate(FakeWorkbench(scripted=[failed]), plan, ("S1",)).details == "npm ERR!"
 
 
-def test_failure_text_is_cut_short():
-    case = parse_junit(f'<testsuite><testcase name="a"><failure>{"x" * 5000}</failure></testcase></testsuite>').cases[0]
-    assert len(case.failure) == 800
+def test_failure_text_has_the_error_first_and_is_cut_at_whole_words():
+    source = "def test_a(): pass " * 500
+    case = parse_junit('<testsuite><testcase name="a"><failure message="AssertionError: assert 1 == 2">'
+                       f'{source}secret-{"x" * 100} test_a.py:9: AssertionError</failure></testcase></testsuite>').cases[0]
+    assert case.failure.startswith("AssertionError: assert 1 == 2") and case.failure.endswith("test_a.py:9: AssertionError")
+    assert len(case.failure) <= 810
+    cut = parse_junit(f'<testsuite><testcase name="a"><failure>{"word " * 79}{"p" * 900}</failure></testcase></testsuite>')
+    assert "p" not in cut.cases[0].failure
+
+
+def test_many_failures_are_named_then_counted(plan):
+    cases = "".join(f'<testcase name="t{index}"><failure>why{index}</failure></testcase>' for index in range(70))
+    failed = (CommandResult(1, "", False), f"<testsuite>{cases}</testsuite>")
+    details = run_acceptance_gate(FakeWorkbench(scripted=[failed]), plan, ("S1",)).details
+    assert "why9" in details and "why10" not in details
+    assert "failed: t49" in details and "failed: t50" not in details and "and 20 more failed tests" in details
+
+
+def test_longer_scenario_id_is_not_a_tag_for_a_shorter_one():
+    from aba.verify import _tags_in
+
+    ids = ("S1", "S1-empty", "S2")
+    assert _tags_in("test_x[S1-empty]", ids) == {"S1-empty"}
+    assert _tags_in("test_x[abc-S1-empty-S2]", ids) == {"S1-empty", "S2"}
+    assert _tags_in("test_x[S1-S1-empty]", ids) == {"S1", "S1-empty"}
+    assert _tags_in("[S2] handles a-S1-b [x]", ids) == {"S2"}
 
 
 @pytest.mark.parametrize("name, counts", [

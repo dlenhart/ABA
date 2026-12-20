@@ -417,7 +417,8 @@ it is local, from what `claude -p --output-format json` already returns. `REPORT
   the path in `$ABA_REPORT_PATH` (under `/aba-reports` in the workbench, a mount outside the repo).
   The driver clears the report, runs the command, and reads the report itself.
 - **Acceptance tests** live in `tests/acceptance/<item id>/`, and each test's name contains its
-  scenario id in brackets, e.g. `[S3] recipe survives a restart`. The acceptance command must be
+  scenario id in brackets, e.g. `[S3] recipe survives a restart`; in pytest's final bracket the id may be
+  one whole part between dashes (`test_x[abc-S3]`). The acceptance command must be
   self-contained: it starts and stops the app itself (e.g. Playwright's `webServer`).
 - **Commits per step:** `aba: start run <id>`, `aba: begin <item> r<n> <role>` (with the in-progress
   marker), then `aba: <item> r<n> <role> -> <outcome>`. On resume, a marker means the step was cut

@@ -140,6 +140,9 @@ def main(argv: list[str] | None = None, notifier: Notifier | None = None) -> int
     except KNOWN_REFUSALS as refusal:
         print(f"aba: {refusal}", file=sys.stderr)
         return EXIT_ERROR
+    except GitCommandFailed as error:
+        print(f"aba: {_printable(str(error))}", file=sys.stderr)
+        return EXIT_ERROR
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -727,6 +727,15 @@ class WorkbenchSession:
                 print(f"aba: teardown step failed: {error}", file=sys.stderr)
 
 
+def remove_leftover_workbench(docker: DockerClient, repo_root: Path) -> None:
+    """Remove the workbench a crashed run or closed session left running, if any. With Docker
+    unreachable nothing can be running, so that is not an error."""
+    try:
+        docker.run(["rm", "-f", workbench_name_for(repo_root)], 60)
+    except DockerUnavailable:
+        return
+
+
 # --- compose stack ---
 # The app's own `docker-compose.yml`, run on the host's Docker by ABA (never by an agent). It is
 # validated (`aba.verify.check_compose_config`) on the resolved model before anything runs.

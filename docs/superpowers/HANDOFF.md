@@ -4,8 +4,9 @@ Updated 2026-12-20. ABA is going open source as a Claude Code plugin; see "Decid
 Plan 4 was finished 2026-12-14 (reviewed, fixed, end-to-end passed).
 Read this first, then the design: `docs/superpowers/specs/2026-12-14-autonomous-build-pipeline-design.md`.
 
-**Next: the user reviews and commits Plan 10, then publishes** (see "Left for the user to publish").
-Suggested first: a fresh-context review of Plan 10, which touches crash recovery and the integrity check.
+**Plan 10 is committed (`55bc299`) and the GitHub repo is public.** Its fresh-context review found three
+Important issues and several minor ones, all fixed but uncommitted (see the plan's "Fixed after the
+review"). Next: the user commits those.
 
 **The manual test plan (`docs/superpowers/TEST-PLAN.md`) was finished 2026-12-20; the user is happy with
 the results.** Three things it didn't show: a first-time workbench image build (test 3 reused an image),
@@ -16,9 +17,6 @@ the fixed discard path in a live build (the Docker and unit tests cover it), and
 |---|---|---|---|
 | `aba_test2`, tip calculator (CLI) | 9/9 scenarios; crashed once, resumed; I3 took 3 rounds | about $2.06 | Discarding a step crashed the build; a scenario tag among several pytest parameters wasn't counted |
 | `aba_test3`, notes (web, Postgres) | 8/8, also packaged; I1 to I3 in one round each; `final` blocked once | about $2.51 | Chromium forces HTTPS for the host name `web`; failed tests weren't named in the feedback |
-
-Reported, not checked yet: after an unblock, `REPORT.md`'s run summary still shows `final` as
-`needs_human`, although its items table says `done`.
 
 ## What ABA is
 
@@ -40,8 +38,8 @@ doc has the full story and every decision.
 | 6. Install and doctor | Committed; manual tests passed | `scripts/install.sh`, `aba doctor`, `aba --version` |
 | 7. Resume | Committed; manual tests passed | `/aba:resume`, `aba status`, shared `skills/plan/build.md` |
 | 8. Security | Committed; the first real web build passed (`aba_test3`) | Reduced workbench privileges, safe report reads, credentials file permissions, Postgres `app` role |
-| 9. Release prep | Committed; publishing left to the user | MIT license, public README, CI, plugin metadata |
-| 10. Manual test fixes | Built 2026-12-20, uncommitted | Discarding a step no longer crashes the build, git errors shown, scenario tags among several pytest parameters, honest CLI report, packaged app tested by IP address, failed tests named in the feedback. Plan: `docs/superpowers/plans/2026-12-20-plan-10-manual-test-fixes.md` |
+| 9. Release prep | Committed; the GitHub repo is public | MIT license, public README, CI, plugin metadata |
+| 10. Manual test fixes | Committed 2026-12-20; review fixes uncommitted | Discarding a step no longer crashes the build, git errors shown, scenario tags among several pytest parameters, honest CLI report, packaged app tested by IP address, failed tests named in the feedback. Plan: `docs/superpowers/plans/2026-12-20-plan-10-manual-test-fixes.md` |
 
 Each finished plan is in `docs/superpowers/plans/`. Execution ledgers (every ruling made, every
 deferred minor finding) are in `.superpowers/sdd/<plan>/progress.md` (git-ignored, local only).
@@ -118,9 +116,7 @@ variables reach them; confirm in the first real run from a session.
    (the user's choice after the terms research; API-key support could come later). Plan:
    `docs/superpowers/plans/2026-12-16-plan-9-release-prep.md`.
 
-   **Left for the user to publish:** make the GitHub repo public if it isn't yet (the remote already
-   uses the `ABA` name and `main` is pushed), then check the README renders and the tests badge turns green after the
-   first CI run. Optional: a plugin icon (`claude plugin validate .` notes it's missing).
+   **Published 2026-12-20:** the user made the GitHub repo public. Optional: a plugin icon (`claude plugin validate .` notes it's missing).
 
 ### First real run from a session (2026-12-16, `~/Desktop/current_programs/aba_test`)
 

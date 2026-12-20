@@ -2,13 +2,14 @@
 
 import fcntl
 import hashlib
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from aba.plan import PLAN_PATHS, compute_plan_hash
 from aba.policy_gate import Role
-from aba.runtime import READ_ONLY_IN_WORKBENCH, repo_identity
+from aba.runtime import PROTECTED_FILES, READ_ONLY_IN_WORKBENCH, repo_identity
 from aba.verify import (
     GIT_EXECUTION_TARGETS,
     INTEGRITY_TARGETS,
@@ -144,6 +145,10 @@ def is_run_active(lock_path: Path) -> bool:
 _ALLOWED_WHILE_DISCARDING = frozenset(INTEGRITY_TARGETS) - frozenset(GIT_EXECUTION_TARGETS)
 
 
+# Folders the workbench mounts that hold the app's files; `.git` is git's own to manage.
+_MOUNTED_FOLDERS = tuple(path for path in READ_ONLY_IN_WORKBENCH if path != ".git" and path not in PROTECTED_FILES)
+
+
 class GitCommandFailed(subprocess.CalledProcessError):
     """Raised when git fails on the target repo. The message carries git's own error text."""
 
@@ -219,9 +224,7 @@ class HardenedGit:
         """Stash every uncommitted change, untracked files included. Returns True if anything was saved."""
         if not self.is_dirty():
             return False
-        # A leftover workbench may still have the empty protected folders mounted (see below).
-        kept = [f":(exclude){directory}" for directory in self._empty_protected_directories()]
-        self._git("stash", "push", "-q", "--include-untracked", "-m", message, "--", ".", *kept)
+        self._git("stash", "push", "-q", "--include-untracked", "-m", message)
         return True
 
     def diff_since(self, commit: str, excluded: tuple[str, ...] = ()) -> str:
@@ -262,14 +265,31 @@ class HardenedGit:
         file inside a protected path survives a reset and must still be checked.
         """
         self._git("reset", "-q", "--hard", "HEAD", allowed=_ALLOWED_WHILE_DISCARDING)
-        kept = [f"--exclude=/{directory}" for directory in self._empty_protected_directories()]
+        # Docker refuses to delete a folder the running workbench has mounted, so git never gets to:
+        # the protected folders are emptied first, and the ones left empty are excluded.
+        mounted = [directory for directory in _MOUNTED_FOLDERS if self._is_real_directory(directory)]
+        for directory in mounted:
+            self._remove_untracked_files_in(directory)
+        kept = [f"--exclude=/{directory}" for directory in mounted if not any((self._repo_root / directory).iterdir())]
         self._git("clean", "-q", "-f", "-d", *kept, allowed=_ALLOWED_WHILE_DISCARDING)
 
-    def _empty_protected_directories(self) -> list[str]:
-        """The empty folders ABA made so it could mount them read-only (e.g. `.claude`). Git doesn't
-        track them and would delete them, which Docker refuses while the workbench has them mounted."""
-        candidates = [(directory, self._repo_root / directory) for directory in READ_ONLY_IN_WORKBENCH]
-        return [directory for directory, path in candidates if path.is_dir() and not any(path.iterdir())]
+    def _is_real_directory(self, relative_path: str) -> bool:
+        path = self._repo_root / relative_path
+        return path.is_dir() and not path.is_symlink()
+
+    def _remove_untracked_files_in(self, directory: str) -> None:
+        """Remove a folder's untracked files (ignored ones stay) and the subfolders left empty, but
+        not the folder itself."""
+        listed = self._git("ls-files", "--others", "--exclude-standard", "-z", "--", directory,
+                           allowed=_ALLOWED_WHILE_DISCARDING)
+        for relative_path in filter(None, listed.split("\0")):
+            path = self._repo_root / relative_path
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+        root = self._repo_root / directory
+        for current, _, _ in os.walk(root, topdown=False, followlinks=False):
+            if Path(current) != root and not any(Path(current).iterdir()):
+                Path(current).rmdir()
 
     def _base_command(self) -> list[str]:
         return [

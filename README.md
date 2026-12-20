@@ -141,7 +141,8 @@ The rules ABA enforces, so the plan has to fit them:
 - **Test reports.** `unit_tests` and `acceptance_tests` must write JUnit XML to `$ABA_REPORT_PATH`.
   ABA runs them itself and reads the report; at least one test must run.
 - **Acceptance tests** live in `tests/acceptance/<item id>/`, and each test's name contains its
-  scenario id in brackets (`[S1] adds a recipe`, or pytest's `test_adds[soup-S1]`). The acceptance command starts and stops the app
+  scenario id in brackets (`[S1] adds a recipe`, or pytest's `test_adds[soup-S1]`, where the
+  id is a whole part between dashes). The acceptance command starts and stops the app
   itself (e.g. Playwright's `webServer`), and when `ABA_APP_URL` is set it must test that URL and
   start nothing (that's how the final pass tests the packaged app).
 - **Packaging.** Every app ships a `Dockerfile` (ending with a non-root `USER`) and a

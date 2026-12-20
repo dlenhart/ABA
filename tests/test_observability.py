@@ -104,7 +104,7 @@ def test_summary_counts_rounds_and_cost_per_role():
 
 def test_render_contains_every_item():
     text = render_run_summary(summarize(RECORDS))
-    assert "| I1 | 2 | 3 | coder_ready |" in text and "| I2 |" in text
+    assert "| I1 | 2 | 3 |" in text and "| I2 |" in text
 
 
 # --- round records (Plan 4) ---

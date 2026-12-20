@@ -81,6 +81,7 @@ from aba.runtime import (
     WorkbenchUnavailable,
     load_or_create_credentials,
     prepare_protected_directories,
+    remove_leftover_workbench,
 )
 from aba.runtime import ComposeStack, final_project_name
 from aba.verify import (
@@ -139,9 +140,11 @@ class Driver:
         user_claude_md: Path,
         secrets: tuple[str, ...] = (),
         final_check: FinalCheck | None = None,
+        stop_leftover_workbench: Callable[[], None] = lambda: None,
     ):
         """`secrets` are values (e.g. service passwords) that must never be written into the repo.
-        `final_check` is the final pass's check (a Strategy, so tests can script it)."""
+        `final_check` is the final pass's check (a Strategy, so tests can script it).
+        `stop_leftover_workbench` is called before recovering a cut-off step."""
         self._repo = repo_root.resolve()
         if control.repo_root != self._repo:
             raise ValueError(f"control directory belongs to {control.repo_root}, not {self._repo}")
@@ -151,6 +154,7 @@ class Driver:
         self._clock = clock
         self._user_claude_md = user_claude_md
         self._final_check = final_check
+        self._stop_leftover_workbench = stop_leftover_workbench
         self._plan: Plan | None = None
         self._state: RunState | None = None
 
@@ -231,6 +235,9 @@ class Driver:
         if state is not None and state.in_progress is not None:
             marker = state.in_progress
             label = f"{marker.item_id} r{marker.round} {marker.role}"
+            # A closed session can leave its workbench running, with folders mounted that git must
+            # be able to delete here.
+            self._stop_leftover_workbench()
             stashed = self._git.save_uncommitted_changes(f"aba: uncommitted changes when resuming cut-off {label}")
             self._git.discard_uncommitted_changes()
             self._guard.accept_current()
@@ -689,6 +696,7 @@ def run_plan(
             user_claude_md or Path.home() / ".claude" / "CLAUDE.md",
             secrets=tuple(credentials.values()),
             final_check=lambda workbench, plan: run_final_check(workbench, plan, stack),
+            stop_leftover_workbench=lambda: remove_leftover_workbench(docker, repo),
         )
         # The workbench overlays these read-only; created before the driver's integrity baseline
         # so their appearance isn't mistaken for tampering.

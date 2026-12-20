@@ -1,6 +1,6 @@
 # ABA Plan 10: Fixes From the Manual Tests — Implementation Plan
 
-> **Status: built 2026-12-20, uncommitted.** See "What changed while building". The user's rules: **tests after implementation, never TDD; never commit.**
+> **Status: built 2026-12-20, committed (`55bc299`).** See "What changed while building". The user's rules: **tests after implementation, never TDD; never commit.**
 
 **Goal:** Fix what the 2026-12-20 manual tests found (tip calculator, `aba_test2`) before test 8, the first real web build.
 
@@ -17,7 +17,7 @@
 
 ## Calls made in this plan (check these)
 
-- **A file planted in `.claude/` now stops the run.** Today `git clean` would delete it and the step would be retried. With the directory left out, the integrity check after the discard finds the file and stops the run. Agents are already barred from writing there twice over, so this should only happen when something is badly wrong.
+- *(No longer applies; see "What changed while building".)* **A file planted in `.claude/` now stops the run.** Today `git clean` would delete it and the step would be retried. With the directory left out, the integrity check after the discard finds the file and stops the run. Agents are already barred from writing there twice over, so this should only happen when something is badly wrong.
 - **Tag matching is wider, but not loose.** `S8` must be a whole part: `S80` doesn't count for `S8`. An app value that happens to be exactly `S8` in a test's parameters would count; the test must still be in the item's own folder.
 - **The strict reply format stays.** An unreadable reply should be retried; fix 1 makes that work.
 - **Not in this plan:** QA retrying its own tests before the coder. Fix 3 removes the only cause seen so far, so decide after test 8.
@@ -37,6 +37,20 @@
 | 6 | The coder's feedback was only the end of the output, full of the app's database logs, so it misdiagnosed round 1 | Failed tests and their errors from the JUnit report come before the output, also when the command exits non-zero |
 
 An app that only answers to certain host names must allow any; the coder's and reviewer's prompts say so.
+
+## Fixed after the review (fresh-context review on Opus, 2026-12-20)
+
+| Severity | Finding | Fix |
+|---|---|---|
+| Important | A protected folder holding only untracked files (QA's first tests, with nothing committed there) was still deleted whole, so the discard could still crash | The discard empties protected folders itself; git never deletes one |
+| Important | Ids may contain `-`, so a test for `S1-empty` also counted for `S1` | Longer ids are matched first and used up; only the final bracket is split |
+| Important | pytest's failure text starts with the test's source, so the error could be cut off | The report's `message` comes first, and the start and end are both kept |
+| Minor | Unlimited failed-test names; slow regex on hostile names; a password cut in half escaping redaction; a traceback for git failures in `approve`/`unblock`; a link in place of a protected folder | Capped, regex replaced by splitting, cuts drop whole words, one-line message, links are never skipped |
+
+The stash on resume no longer needs special paths: a leftover workbench is removed before recovery.
+
+**Left as is, for the user:** `IntegrityViolation` (the deliberate stop when a protected path changed)
+still shows a traceback from `aba run`. It was like that before this plan.
 
 ## Tests (after implementation)
 

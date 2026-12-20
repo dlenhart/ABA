@@ -144,10 +144,43 @@ def test_discard_removes_files_planted_in_protected_directories(tmp_path, hooks)
     (repo / ".claude" / "settings.json").write_text("{}")
     (repo / "aba" / "extra.md").write_text("x")
     git.discard_uncommitted_changes()
-    assert not (repo / ".claude" / "settings.json").exists() and not (repo / "aba" / "extra.md").exists()
+    assert (repo / ".claude").is_dir() and not any((repo / ".claude").iterdir())
+    assert (repo / "aba").is_dir() and not (repo / "aba" / "extra.md").exists()
 
 
-def test_stash_saves_everything_and_keeps_empty_protected_directories(tmp_path, hooks):
+def test_discard_empties_a_protected_folder_with_nothing_committed(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    (repo / "tests" / "acceptance" / "I1" / "deep").mkdir(parents=True)
+    git = hardened(repo, hooks)
+    (repo / "tests" / "acceptance" / "I1" / "deep" / "test_x.py").write_text("x")
+    (repo / "tests" / "acceptance" / "ignored.txt").write_text("keep")
+    git.discard_uncommitted_changes()
+    assert [path.name for path in (repo / "tests" / "acceptance").rglob("*")] == ["ignored.txt"]
+
+
+def test_discard_never_follows_a_link_in_a_protected_folder(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    git = hardened(repo, hooks)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep me")
+    (repo / "tests" / "acceptance").mkdir(parents=True)
+    (repo / "tests" / "acceptance" / "link").symlink_to(outside)
+    (repo / ".claude").symlink_to(outside)
+    git.discard_uncommitted_changes()
+    assert (outside / "precious.txt").read_text() == "keep me"
+    assert not (repo / ".claude").is_symlink() and not (repo / "tests" / "acceptance" / "link").is_symlink()
+
+
+def test_discard_leaves_gits_own_folders_alone(tmp_path, hooks):
+    repo = make_committed_repo(tmp_path / "repo")
+    git = hardened(repo, hooks)
+    before = sorted(path for path in (repo / ".git").rglob("*") if path.is_dir())
+    git.discard_uncommitted_changes()
+    assert sorted(path for path in (repo / ".git").rglob("*") if path.is_dir()) == before
+
+
+def test_stash_saves_everything(tmp_path, hooks):
     repo = make_committed_repo(tmp_path / "repo")
     (repo / ".claude").mkdir()
     git = hardened(repo, hooks)
@@ -156,7 +189,7 @@ def test_stash_saves_everything_and_keeps_empty_protected_directories(tmp_path, 
     run_git(repo, "add", "staged.txt")
     (repo / "untracked.txt").write_text("x")
     assert git.save_uncommitted_changes("cut off")
-    assert not git.is_dirty() and (repo / ".claude").is_dir()
+    assert not git.is_dirty()
     saved = run_git(repo, "stash", "show", "--include-untracked", "--name-only").split()
     assert set(saved) == {"README.md", "staged.txt", "untracked.txt"}
 

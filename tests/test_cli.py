@@ -81,6 +81,15 @@ def test_git_failure_prints_gits_message_and_how_to_resume(repo, monkeypatch, ca
     assert notifier.messages == [("ABA", "Stopped: a git command failed. See the terminal.")]
 
 
+def test_git_failure_in_other_commands_is_one_line(repo, monkeypatch, capsys):
+    def fail(*arguments):
+        raise GitCommandFailed(128, ["git"], "", "fatal: Unable to create index.lock")
+
+    monkeypatch.setattr(cli, "unblock", fail)
+    assert cli.main(["unblock", str(repo), "I1"]) == 1
+    assert capsys.readouterr().err == "aba: git failed (exit 128): fatal: Unable to create index.lock\n"
+
+
 def test_unexpected_error_notifies_and_raises(repo, monkeypatch):
     def crash(path):
         raise KeyError("bug")

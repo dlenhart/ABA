@@ -325,7 +325,18 @@ def _read_case(element: ElementTree.Element) -> TestCase:
 
 
 def _failure_text(failure: ElementTree.Element) -> str:
-    return (failure.text or failure.get("message") or "").strip()[:MAX_FAILURE_CHARACTERS]
+    """The error first: pytest puts it in `message`, and starts the text with the test's source."""
+    message, text = (failure.get("message") or "").strip(), (failure.text or "").strip()
+    return _shorten(text if message in text[:MAX_FAILURE_CHARACTERS // 2] else f"{message}\n{text}", MAX_FAILURE_CHARACTERS)
+
+
+def _shorten(text: str, limit: int) -> str:
+    """Keep the start and the end. A word at a cut is dropped whole: it could be part of a password,
+    which redaction (whole values only) would miss."""
+    if len(text) <= limit:
+        return text
+    start, end = text[:limit // 2], text[-(limit // 2):]
+    return re.sub(r"\S*\Z", "", start) + "[...]" + re.sub(r"\A\S*", "", end)
 
 
 # --- gates ---
@@ -336,6 +347,8 @@ ACCEPTANCE_REPORT = "acceptance.xml"
 GATE_TIMEOUT_SECONDS = 900
 DENIAL_THRESHOLD = 3
 MAX_DESCRIBED_FAILURES = 10  # further failed tests are listed by name only
+MAX_NAMED_FAILURES = 50  # and these only counted
+MAX_NAME_CHARACTERS = 300
 
 
 @dataclass(frozen=True)
@@ -376,7 +389,7 @@ def run_acceptance_gate(
     for scenario_id in scenario_ids:
         tagged = [
             case for case in report.cases
-            if _is_tagged(case.name, scenario_id) and _is_in_item_folder(case, owners[scenario_id])
+            if scenario_id in _tags_in(case.name, tuple(owners)) and _is_in_item_folder(case, owners[scenario_id])
         ]
         if not tagged:
             missing.append(scenario_id)
@@ -392,12 +405,21 @@ def run_acceptance_gate(
     return GateResult(result.passed, result.summary, result.details, tuple(outcomes))
 
 
-def _is_tagged(test_name: str, scenario_id: str) -> bool:
-    """Whether the name carries `[<id>]`, or the id as one whole part of pytest's final bracket:
-    pytest joins several parameters with `-`, as in `test_rejects[--percent-abc-S8]`."""
-    if f"[{scenario_id}]" in test_name:
-        return True
-    return re.search(rf"\[(?:.*-)?{re.escape(scenario_id)}(?:-.*)?\]$", test_name) is not None
+def _tags_in(test_name: str, scenario_ids: tuple[str, ...]) -> set[str]:
+    """The scenarios a test's name is tagged with: `[<id>]` anywhere, or an id that is a whole part of
+    the final bracket, where pytest joins several parameters with `-` (`test_rejects[--percent-abc-S8]`).
+
+    Ids may contain `-` themselves, so longer ones are matched first and used up: `[S1-empty]` is a
+    tag for `S1-empty`, not for `S1`."""
+    tags = {scenario_id for scenario_id in scenario_ids if f"[{scenario_id}]" in test_name}
+    if not test_name.endswith("]"):
+        return tags
+    parameters = f"-{test_name[test_name.rfind('[') + 1:-1]}-"
+    for scenario_id in sorted(scenario_ids, key=len, reverse=True):
+        if f"-{scenario_id}-" in parameters:
+            tags.add(scenario_id)
+            parameters = parameters.replace(f"-{scenario_id}-", "--")
+    return tags
 
 
 PLAYWRIGHT_VERSION_PROBE = (
@@ -484,8 +506,11 @@ def _failures_in_report(workbench: Workbench, report_name: str) -> str:
 
 def _describe_failures(report: TestReport) -> list[str]:
     failed = [case for case in report.cases if case.outcome == "failed"]
-    return [f"failed: {case.name}" + (f"\n{case.failure}" if case.failure and index < MAX_DESCRIBED_FAILURES else "")
-            for index, case in enumerate(failed)]
+    names = [f"failed: {_shorten(case.name, MAX_NAME_CHARACTERS)}" for case in failed[:MAX_NAMED_FAILURES]]
+    described = [f"{name}\n{case.failure}" if case.failure else name
+                 for name, case in zip(names, failed[:MAX_DESCRIBED_FAILURES])]
+    unnamed = len(failed) - len(names)
+    return described + names[MAX_DESCRIBED_FAILURES:] + ([f"and {unnamed} more failed tests"] if unnamed else [])
 
 
 # A missing scenario is most often a passing test whose name lacks the tag, so the feedback says how

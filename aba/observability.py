@@ -160,7 +160,6 @@ class ItemSummary:
     item_id: str
     rounds_used: int
     calls: int
-    last_outcome: str
 
 
 @dataclass(frozen=True)
@@ -186,7 +185,7 @@ def summarize(records: list[CallRecord]) -> RunSummary:
         by_item[record.item_id].append(record)
         by_role[record.role].append(record)
     items = tuple(
-        ItemSummary(item_id, max(r.round for r in calls), len(calls), calls[-1].outcome)
+        ItemSummary(item_id, max(r.round for r in calls), len(calls))
         for item_id, calls in by_item.items()
     )
     roles = tuple(
@@ -207,8 +206,8 @@ def summarize(records: list[CallRecord]) -> RunSummary:
 
 
 def render_run_summary(summary: RunSummary) -> str:
-    lines = ["## Run summary", "", "| Item | Rounds | Calls | Last outcome |", "|---|---|---|---|"]
-    lines += [f"| {i.item_id} | {i.rounds_used} | {i.calls} | {i.last_outcome} |" for i in summary.items]
+    lines = ["## Run summary", "", "| Item | Rounds | Agent calls |", "|---|---|---|"]
+    lines += [f"| {i.item_id} | {i.rounds_used} | {i.calls} |" for i in summary.items]
     lines += ["", "| Role | Calls | Seconds | Cost (USD, estimate) |", "|---|---|---|---|"]
     lines += [f"| {r.role} | {r.calls} | {r.total_seconds} | {r.total_cost_usd} |" for r in summary.roles]
     lines += ["", f"Permission denials: {summary.total_denials}. Usage-limit stops: {summary.usage_limit_stops}."]
