@@ -116,5 +116,5 @@ In `aba_test3`, with the plugin loaded:
 ## After testing
 
 - Delete the throwaway folders (`aba_test2`, the web app) when done. To remove an app's Docker
-  leftovers, see the README's "What ABA creates in Docker".
+  leftovers, see "What ABA creates in Docker" in `docs/reference.md`.
 - Anything that failed: note the step and the output, and bring it to the next session.

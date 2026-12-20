@@ -26,7 +26,9 @@ plans ABA builds. `README.md` explains both; read it first.
 - **Use the harness vocabulary** (context builder, LLM, policy gate, runtime, verify, accepted
   result, constraints, observability, feedback signals); see the design's Vocabulary section.
 - **Plain language** in anything a user reads: lead with the outcome, tables for results.
-- **Update `README.md` with every change** to what ABA does or how it's used, and this file when
+- **Update the docs with every change** to what ABA does or how it's used: `README.md` is the short, friendly
+  guide for newcomers (plain words, one command per block, no dense paragraphs), and `docs/reference.md`
+  holds the details. Update this file when
   how the repo is worked on changes. `docs/superpowers/HANDOFF.md` holds where things stand.
 
 ## Tests
@@ -53,4 +55,4 @@ Ask the user before running anything that spends Claude usage, and use Sonnet fo
 - `plugin.json`'s version matches `pyproject.toml`'s (a test checks): the skills and the `aba`
   command they call are released together.
 - The plan contract the skill writes to is `aba/plan.py` (model and rules) plus `aba check`
-  (`check_plan_files` in `aba/verify.py`). Change the contract there, then the skill and the README.
+  (`check_plan_files` in `aba/verify.py`). Change the contract there, then the skill and `docs/reference.md`.

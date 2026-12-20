@@ -6,7 +6,8 @@ Read this first, then the design: `docs/superpowers/specs/2026-12-14-autonomous-
 
 **Resume here** (the user says "resume aba"; written 2026-12-20):
 
-1. Check `git status`: the user was about to commit all of `/aba:feature` (Plan 11) as "add /aba:feature".
+1. `/aba:feature` (Plan 11) is committed (`320396b`). After it, the README was rewritten to be friendlier and its
+   details moved to `docs/reference.md`; check `git status` for whether that is committed.
 2. Next trial, by the user in `~/Desktop/current_programs/aba_test3`: `/aba:feature pin a note to the top`. It is
    the first to change stored data: existing notes must survive, and S2 (newest first) changes. Then a trial
    that removes something (the pin feature will do). Both spend the user's Claude usage.
@@ -66,7 +67,7 @@ Today only `postgres` and `redis` are accepted (`Service` in `aba/plan.py`), and
       ones (Postgres, Redis, MySQL/MariaDB, MongoDB). A preset alone would keep ABA choosing for the user.
 - [ ] Keep the security rules for any image: private network, no host ports, no new privileges, generated
       passwords never in the repo. Postgres's restricted `app` role has no generic equivalent; decide what a
-      custom service gets instead, and say so in the README's security model.
+      custom service gets instead, and say so in the security model (`docs/reference.md`).
 - [ ] Command-line clients in the workbench: only Postgres's and Redis's are in the base image. Others go in
       the app's `aba/workbench.Dockerfile`.
 - [ ] Plans already approved with `postgres` or `redis` must keep working unchanged.
@@ -235,7 +236,7 @@ ABA_RUN_GUARDRAIL_TESTS=1 uv run pytest tests/test_guardrails.py    # real Claud
 ANTHROPIC_MODEL=sonnet ABA_RUN_END_TO_END=1 uv run pytest tests/test_end_to_end.py -v -s   # real build; costs usage
 ```
 
-Using ABA on an app: see the README's "Building an app, step by step".
+Using ABA on an app: see the README. Details: `docs/reference.md` (split from the README 2026-12-20).
 
 ## How this user works (keep doing this)
 
